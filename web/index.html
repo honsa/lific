@@ -13,12 +13,19 @@
     <meta name="apple-mobile-web-app-title" content="Lific" />
     <meta name="theme-color" content="#fafcfb" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#1c221f" media="(prefers-color-scheme: dark)" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=DM+Sans:ital,opsz,wght@0,9..40,300..700;1,9..40,300..700&display=swap"
-      rel="stylesheet"
-    />
+    <!-- Fonts: Google Services removed for privacy. Using system/fallback fonts. -->
+    <style>
+      :root {
+        --font-primary: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        --font-mono: "SF Mono", Monaco, "Cascadia Code", "Courier New", monospace;
+      }
+      body {
+        font-family: var(--font-primary);
+      }
+      code, pre {
+        font-family: var(--font-mono);
+      }
+    </style>
     <!-- Prevent flash of wrong appearance: apply theme/accent/density/
          font-scale/motion before anything renders. Mirrors the logic in
          src/lib/theme.ts — keep the two in sync (LIF-238). -->
