@@ -7,7 +7,7 @@ An **export** is for reading: Markdown files you can keep in a repository or ope
 
 ## Exports
 
-Exports need **viewer** on the project, or an administrator for a workspace page when enforcement is on. Two exports run at a time across the instance; a third is refused with `429` and `Retry-After: 30`. A download that makes no progress for 30 seconds, or runs longer than 30 minutes, is ended. Very large exports are refused with `400` before anything is written; [Limits](/docs/limits#exports) lists the ceilings.
+Exports need **viewer** on the project, or an administrator for a workspace page. Two exports run at a time across the instance; a third is refused with `429` and `Retry-After: 30`. A download that makes no progress for 30 seconds, or runs longer than 30 minutes, is ended. Very large exports are refused with `400` before anything is written; [Limits](/docs/limits#exports) lists the ceilings.
 
 ### GET `/api/export/issues/{identifier}`
 
@@ -42,9 +42,11 @@ Issue and project exports are scoped to the caller. An issue's frontmatter lists
 
 An archive copies one project, with its issues, pages, plans, comments, attachments, history and activity log, into a **new private project** on another instance. Memberships, credentials, saved views and repository bindings do not travel, and an import never merges into an existing project. [Project archives](/docs/project-archives) explains the whole procedure and what to check afterwards.
 
-Because an archive holds a project's full history, including text that was later deleted, these three routes accept **only a browser session token** in the `Authorization` header. API keys, operator keys, OAuth tokens, connected tools, and the first-administrator identity of an instance without authentication all get `403`. The session is checked again at every step, including inside the transaction that reads or writes the project.
+Because an archive holds a project's full history, including text that was later deleted, these three routes accept **only a browser session**, from the `lific_token` cookie or as a bearer token in the `Authorization` header. API keys, operator keys, OAuth tokens, connected tools, and the first-administrator identity of an instance without authentication all get `403`. The session is checked again at every step, including inside the transaction that reads or writes the project.
 
 One archive export or import runs at a time on the instance; another is `429` with `Retry-After: 30`.
+
+Archives are written in format 3. An import accepts formats 1, 2 and 3, so an instance older than 3.0 cannot import an archive this one exports; upgrade the destination first.
 
 ### GET `/api/project-archives`
 
@@ -69,7 +71,7 @@ Downloads the project as `<identifier>.lific.tar.gz` (`application/gzip`). **Lea
 
 ### POST `/api/project-archives`
 
-Imports an archive as a new project. **Administrator**, even when enforcement is off, because it creates a project and makes you its lead.
+Imports an archive as a new project. **Administrator**, because it creates a project and makes you its lead.
 
 Send `multipart/form-data` with exactly one field, named `archive`, holding the file. Any other field, or a second copy, is `400`. An upload over 128 MiB is `413`. An upload that stalls for 20 seconds, or takes longer than two minutes, is `400`.
 

@@ -1,7 +1,13 @@
 mod arguments;
+pub(crate) mod local_file;
+pub(crate) mod outputs;
 pub(crate) mod page_reads;
-pub(crate) mod preinit;
+#[cfg(test)]
+pub(crate) mod protocol_tests;
+mod read_log;
+mod resources;
 pub(crate) mod schemas;
+pub(crate) mod tool_surface;
 pub(crate) mod tools;
 mod waits;
 
@@ -14,7 +20,7 @@ use std::sync::Mutex;
 use rmcp::{
     ServerHandler,
     handler::server::router::tool::ToolRouter,
-    model::{ProtocolVersion, ServerCapabilities, ServerInfo},
+    model::{CallToolResponse, ServerCapabilities, ServerConfig},
 };
 
 use crate::db::DbPool;
@@ -26,16 +32,44 @@ use crate::storage::AttachmentStore;
 /// HTTP content negotiation used by stdio proxies to carry binary results.
 pub(crate) const INLINE_ATTACHMENT_HEADER: &str = "x-lific-mcp-inline-attachment";
 
+/// Largest `/mcp` request body: a maximum-size `upload_attachment`, whose
+/// file arrives base64-encoded, plus room for the JSON around it. rmcp
+/// refuses anything larger with 413 before parsing it.
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize =
+    crate::api::attachments::DEFAULT_MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 + 1024 * 1024;
+
 /// Direct-call tests still use process-wide context; production HTTP requests
 /// carry their context through rmcp's request extensions instead.
 #[cfg(test)]
 static MCP_HANDLER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Per-request user identity storage.
-/// Protected from races by MCP_HANDLER_LOCK ensuring serial access.
-/// Uses unwrap_or_else to recover from poison (e.g. if a handler panics).
+/// Per-request user identity storage for direct-call tests, one slot per test
+/// thread.
+///
+/// It used to be one process-wide slot. Tests that hold `MCP_HANDLER_LOCK`
+/// serialized among themselves, but a test that calls a tool with no user
+/// set (expecting the first-admin fallback) could read whatever user another
+/// thread's test had just written. Legacy authorization let any user write
+/// anything, so the leak never showed; with roles always enforced it turns
+/// into spurious 403s. Each test thread now sees only what it set.
 #[cfg(test)]
-static MCP_REQUEST_USER: Mutex<Option<AuthUser>> = Mutex::new(None);
+pub(crate) struct ThreadRequestUser;
+
+#[cfg(test)]
+impl ThreadRequestUser {
+    pub(crate) fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'static, Option<AuthUser>>> {
+        thread_local! {
+            static SLOT: &'static Mutex<Option<AuthUser>> =
+                Box::leak(Box::new(Mutex::new(None)));
+        }
+        SLOT.with(|slot| slot.lock())
+    }
+}
+
+#[cfg(test)]
+pub(crate) static MCP_REQUEST_USER: ThreadRequestUser = ThreadRequestUser;
 
 /// Per-request external origin used for structured resource links.
 /// Protected by [`MCP_HANDLER_LOCK`] for the same reason as the identity state.
@@ -52,6 +86,74 @@ enum RequestData {
 
 tokio::task_local! {
     static REQUEST_DATA: RequestData;
+    /// The MCP revision the current tool call's client speaks, when known.
+    static CLIENT_PROTOCOL_VERSION: Option<String>;
+    /// LIF-525: the worker id an HTTP request's session header names, when
+    /// it sends one.
+    static REQUEST_WORKER: Option<String>;
+}
+
+/// Run `future` as a call whose HTTP session header named `worker`.
+#[cfg(test)]
+pub(crate) async fn with_request_worker<Fut, R>(worker: Option<String>, future: Fut) -> R
+where
+    Fut: std::future::Future<Output = R>,
+{
+    REQUEST_WORKER.scope(worker, future).await
+}
+
+/// LIF-525: the worker id an HTTP request's headers name, if any.
+/// `X-Lific-Worker` comes first and is taken as sent when it is a valid
+/// worker id (what `lific mcp --remote` sends, and how a client resumes a
+/// claim); `Mcp-Session-Id`, the protocol's own, is hashed.
+pub(crate) fn worker_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    header("x-lific-worker")
+        .and_then(crate::db::queries::claims::worker_from_header)
+        .or_else(|| {
+            header("mcp-session-id").and_then(crate::db::queries::claims::worker_from_session)
+        })
+}
+
+/// Whether the current tool call's client understands `resource_link`
+/// content, added in MCP 2025-06-18. Unknown means no.
+pub(crate) fn client_supports_resource_links() -> bool {
+    CLIENT_PROTOCOL_VERSION
+        .try_with(|version| {
+            version
+                .as_deref()
+                .is_some_and(|version| version >= "2025-06-18")
+        })
+        .unwrap_or(false)
+}
+
+/// Run `future` as a call from a client speaking `version`.
+pub(crate) async fn with_client_protocol<Fut, R>(version: Option<String>, future: Fut) -> R
+where
+    Fut: std::future::Future<Output = R>,
+{
+    CLIENT_PROTOCOL_VERSION.scope(version, future).await
+}
+
+/// The revision a request's client speaks: its per-request metadata or
+/// handshake, else the `MCP-Protocol-Version` header a stateless HTTP client
+/// sends with every request.
+fn request_protocol_version(
+    context: &rmcp::service::RequestContext<rmcp::service::RoleServer>,
+) -> Option<String> {
+    context
+        .protocol_version()
+        .map(|version| version.to_string())
+        .or_else(|| {
+            context
+                .extensions
+                .get::<axum::http::request::Parts>()?
+                .headers
+                .get("mcp-protocol-version")?
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        })
 }
 
 /// Most tools use synchronous SQLite calls on Tokio workers. Bound concurrent
@@ -272,7 +374,7 @@ impl StdioAuthFailed {
          restart the MCP server.";
 
     fn into_tool_result(self) -> rmcp::model::CallToolResult {
-        rmcp::model::CallToolResult::error(vec![rmcp::model::Content::text(Self::MESSAGE)])
+        rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(Self::MESSAGE)])
     }
 }
 
@@ -330,13 +432,14 @@ pub(crate) fn issue_link_context_reads() -> usize {
 /// `get_info`. This is unconditional context cost on every session, so the
 /// convention guidance appended after the discovery guidance is kept tight
 /// (imperative, no filler). Extracted as a const so it stays testable.
-const SERVER_INSTRUCTIONS: &str = "Lific is an issue tracker. On resume, call get_briefing(project='X', since='<last cursor>') first; omit since the first time. \
+const SERVER_INSTRUCTIONS: &str = "Lific is an issue tracker. Open every session with get_briefing(project='X', since='last'). \
      list_resources(resource_type='project') lists projects. list_issues filters issues; workable=true gives open issues with no open blocker. \
      search finds text in issues and pages. \
      When you finish an issue, set status='done'. Keep each issue one self-contained change, filed in one of the project's modules. \
      For small text changes use edit_issue and edit_page, not full updates. \
      Use plans (create_plan) for multi-step or multi-session work; a step can mirror an issue. get_plan(plan='X-PLAN-1') gives a plan's full tree. \
-     Use pages for documentation and design notes.";
+     Use pages for documentation and design notes. \
+     A project can have a conventions page, the rules for working with its issues, pages and plans; get_briefing opens with it, and you follow it when working in that tracker.";
 
 /// LIF-452: the one sentence a repository-bound stdio session appends to
 /// [`SERVER_INSTRUCTIONS`]. Kept to a single clause for the same reason the
@@ -374,6 +477,10 @@ pub struct LificMcp {
     /// [`LificMcp::project_or_bound`] for the per-tool policy. Always `None`
     /// on the HTTP transport, which has no single working directory to bind.
     bound_project: Option<String>,
+    /// LIF-525: this stdio process's worker id, minted at startup and
+    /// replaced when a claim passes back an earlier id to resume it. `None`
+    /// on HTTP, where the worker comes from each request's session header.
+    stdio_worker: Option<Arc<std::sync::Mutex<String>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -400,6 +507,7 @@ impl LificMcp {
             transport: McpTransport::Http,
             stdio_auth: None,
             bound_project: None,
+            stdio_worker: None,
         }
     }
 
@@ -421,8 +529,54 @@ impl LificMcp {
         Self {
             transport: McpTransport::Stdio,
             stdio_auth: auth.map(Arc::new),
+            stdio_worker: Some(Arc::new(std::sync::Mutex::new(
+                crate::db::queries::claims::mint_worker("p"),
+            ))),
             ..Self::with_realtime(db, RealtimeHub::new())
         }
+    }
+
+    /// LIF-525: this session's worker id: the HTTP request's session header,
+    /// else the stdio process's own id. `None` for a stateless HTTP request
+    /// with no session header, whose claims are tied to the account alone.
+    pub(crate) fn session_worker(&self) -> Option<String> {
+        REQUEST_WORKER
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.stdio_worker
+                    .as_ref()
+                    .map(|worker| worker.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            })
+    }
+
+    /// LIF-525: whether this server is a stdio process, which keeps a worker
+    /// id of its own and can take over another. Over HTTP the worker is each
+    /// request's header.
+    pub(crate) fn has_own_worker(&self) -> bool {
+        self.stdio_worker.is_some()
+    }
+
+    /// LIF-525: a stdio process takes over the worker id a resumed claim
+    /// named, so its later reads and claims see that claim as its own.
+    /// HTTP has no per-session state to keep it in; the client sends the id
+    /// as `X-Lific-Worker` instead.
+    pub(crate) fn adopt_worker(&self, worker: &str) {
+        if let Some(current) = &self.stdio_worker {
+            *current.lock().unwrap_or_else(|e| e.into_inner()) = worker.to_string();
+        }
+    }
+
+    /// LIF-525: who the current call claims as. The account that
+    /// authenticated (a bot is itself, not its owner), and `worker` when the
+    /// caller passed one, else the session's worker id.
+    pub(crate) fn claimant(&self, worker: Option<&str>) -> Option<crate::db::models::Claimant> {
+        let user_id = current_identity(&self.db)?.user.id;
+        Some(crate::db::models::Claimant {
+            user_id,
+            worker: worker.map(str::to_string).or_else(|| self.session_worker()),
+        })
     }
 
     /// The stdio revalidation seam. Every tool call goes through here.
@@ -468,17 +622,15 @@ impl LificMcp {
     /// surfacing anything to the model. A tool error reaches the agent as text
     /// it can read and act on, which is the whole point of telling it to
     /// reconnect. Either way `f` never runs.
-    async fn dispatch_tool<F, Fut>(
-        &self,
-        f: F,
-    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData>
+    async fn dispatch_tool<F, Fut, R>(&self, f: F) -> Result<R, rmcp::ErrorData>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<rmcp::model::CallToolResult, rmcp::ErrorData>>,
+        Fut: std::future::Future<Output = Result<R, rmcp::ErrorData>>,
+        rmcp::model::CallToolResult: Into<R>,
     {
         match self.with_stdio_auth(f).await {
             Ok(result) => result,
-            Err(StdioAuthFailed) => Ok(StdioAuthFailed.into_tool_result()),
+            Err(StdioAuthFailed) => Ok(StdioAuthFailed.into_tool_result().into()),
         }
     }
 
@@ -619,20 +771,112 @@ impl LificMcp {
             })
             .collect()
     }
+
+    /// The output schema a tool declares on the live surface, if any: the
+    /// twin of [`Self::list_tool_schemas`] for `outputSchema` (LIF-563).
+    pub(crate) fn tool_output_schema(&self, name: &str) -> Option<serde_json::Value> {
+        self.tool_router
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.output_schema)
+            .map(|schema| serde_json::Value::Object((*schema).clone()))
+    }
+}
+
+/// The prefix every tool failure's text starts with (`tools::error_response`).
+pub(crate) const TOOL_ERROR_PREFIX: &str = "Error: ";
+
+/// Tools return their failures as text starting with `Error: `, which rmcp
+/// wraps as a successful result. Flag those as `isError: true` so hosts can
+/// tell a failed call from a successful one, leaving the text untouched. No
+/// successful tool output starts with that prefix: each opens with a header
+/// line or frontmatter.
+fn mark_tool_error(mut result: rmcp::model::CallToolResult) -> rmcp::model::CallToolResult {
+    let failed = result
+        .content
+        .first()
+        .and_then(|content| content.as_text())
+        .is_some_and(|text| text.text.starts_with(TOOL_ERROR_PREFIX));
+    if failed {
+        result.is_error = Some(true);
+    }
+    result
+}
+
+/// Who an MCP request runs as, taken from the HTTP request it arrived on.
+/// Stdio requests carry nothing here; their identity is the stdio credential.
+enum RequestScope {
+    Http(Arc<HttpRequestData>),
+    HttpUser(Option<AuthUser>),
+    Stdio,
+}
+
+impl RequestScope {
+    async fn run<Fut, R>(self, future: Fut) -> R
+    where
+        Fut: std::future::Future<Output = R>,
+    {
+        match self {
+            Self::Http(http) => scope_request_data(RequestData::Http(http), future).await,
+            Self::HttpUser(user) => scope_request_context(user, None, future).await,
+            Self::Stdio => future.await,
+        }
+    }
+}
+
+impl LificMcp {
+    /// rmcp copies the HTTP request's extensions into the request context;
+    /// take the identity the auth layer put there. An HTTP request without
+    /// one is a wiring bug, never an anonymous caller.
+    fn take_request_scope(
+        &self,
+        context: &mut rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<RequestScope, rmcp::ErrorData> {
+        let parts = context.extensions.get_mut::<axum::http::request::Parts>();
+        let (http_context, http_user) = match parts {
+            Some(parts) => (
+                parts.extensions.remove::<Arc<HttpRequestData>>(),
+                parts.extensions.remove::<Option<AuthUser>>(),
+            ),
+            None => (None, None),
+        };
+        match (http_context, http_user) {
+            (Some(http), _) => Ok(RequestScope::Http(http)),
+            (None, Some(user)) if self.transport == McpTransport::Http => {
+                Ok(RequestScope::HttpUser(user))
+            }
+            (None, None) if self.transport == McpTransport::Http => {
+                tracing::error!("HTTP MCP request has no request context");
+                Err(rmcp::ErrorData::internal_error(
+                    "HTTP MCP request context missing",
+                    None,
+                ))
+            }
+            _ => Ok(RequestScope::Stdio),
+        }
+    }
 }
 
 impl ServerHandler for LificMcp {
-    fn get_info(&self) -> ServerInfo {
-        // Pin to 2025-03-26: rmcp defaults to 2025-06-18 which many clients
-        // (including Zed) skipped, going straight from 2025-03-26 to 2025-11-25.
-        let info = ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_protocol_version(ProtocolVersion::V_2025_03_26)
-            // Identify as lific, not rmcp's build-env default — this name is
-            // what connected clients (and `lific doctor`) display.
-            .with_server_info(rmcp::model::Implementation::new(
-                "lific",
-                env!("CARGO_PKG_VERSION"),
-            ));
+    fn get_info(&self) -> ServerConfig {
+        // No protocol pin: rmcp negotiates per client. An `initialize` naming
+        // a version we know (Zed's 2025-03-26 included) gets that version
+        // back, and a 2026-07-28 client skips `initialize` for
+        // `server/discover` and per-request `_meta`.
+        let info = ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_experimental_with(tool_surface::experimental_capabilities())
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+        // Identify as lific, not rmcp's build-env default — this name is
+        // what connected clients (and `lific doctor`) display.
+        .with_server_info(rmcp::model::Implementation::new(
+            "lific",
+            env!("CARGO_PKG_VERSION"),
+        ));
         // LIF-452: a bound session says so, once, in one sentence. The
         // unbound path stays byte-identical to before the feature existed.
         match &self.bound_project {
@@ -660,7 +904,7 @@ impl ServerHandler for LificMcp {
     /// The one place every MCP tool call passes through, whatever the
     /// transport. The stdio credential check lives here rather than in each
     /// tool for exactly that reason, and so does the rewrite of an
-    /// unknown-parameter error into a did-you-mean (LIF-474).
+    /// unknown-parameter tool error into a did-you-mean (LIF-474).
     ///
     /// Not an `async fn`: the `rmcp` trait declares an explicit
     /// `MaybeSendFuture` bound on the return type, which the desugared form
@@ -670,7 +914,7 @@ impl ServerHandler for LificMcp {
         &self,
         request: rmcp::model::CallToolRequestParams,
         mut context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
-    ) -> impl std::future::Future<Output = Result<rmcp::model::CallToolResult, rmcp::ErrorData>>
+    ) -> impl std::future::Future<Output = Result<CallToolResponse, rmcp::ErrorData>>
     + rmcp::service::MaybeSendFuture
     + '_ {
         async move {
@@ -679,22 +923,12 @@ impl ServerHandler for LificMcp {
                 .acquire_many(mcp_tool_permits_per_call(workers))
                 .await
                 .expect("MCP tool semaphore is never closed");
-            let http_context = context
+            let scope = self.take_request_scope(&mut context)?;
+            let version = request_protocol_version(&context);
+            let worker = context
                 .extensions
-                .get_mut::<axum::http::request::Parts>()
-                .and_then(|parts| parts.extensions.remove::<Arc<HttpRequestData>>());
-            let http_user = context
-                .extensions
-                .get_mut::<axum::http::request::Parts>()
-                .and_then(|parts| parts.extensions.remove::<Option<AuthUser>>());
-            if self.transport == McpTransport::Http && http_context.is_none() && http_user.is_none()
-            {
-                tracing::error!("HTTP MCP tool call has no request context");
-                return Err(rmcp::ErrorData::internal_error(
-                    "HTTP MCP request context missing",
-                    None,
-                ));
-            }
+                .get::<axum::http::request::Parts>()
+                .and_then(|parts| worker_from_headers(&parts.headers));
             let tool = request.name.clone();
             let provided: Vec<String> = request
                 .arguments
@@ -704,25 +938,89 @@ impl ServerHandler for LificMcp {
             let tool_context =
                 rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
             let dispatch = || self.dispatch_tool(|| self.tool_router.call(tool_context));
-            let result = match http_context {
-                Some(http) => scope_request_data(RequestData::Http(http), dispatch()).await,
-                None if self.transport == McpTransport::Http => {
-                    scope_request_context(http_user.flatten(), None, dispatch()).await
+            let result =
+                with_client_protocol(version, REQUEST_WORKER.scope(worker, scope.run(dispatch())))
+                    .await;
+            // rmcp reports argument deserialization failures as a failed tool
+            // result rather than a protocol error, so the rewrite works on
+            // the result text.
+            match result {
+                Ok(CallToolResponse::Complete(result)) => {
+                    let params = self
+                        .tool_router
+                        .get(&tool)
+                        .map(|tool| arguments::ToolParameters::from_schema(&tool.input_schema));
+                    let result =
+                        arguments::explain_unknown_parameter(&tool, params, &provided, result);
+                    Ok(mark_tool_error(result).into())
                 }
-                None => dispatch().await,
-            };
-            result.map_err(|error| {
-                let params = self
-                    .tool_router
-                    .get(&tool)
-                    .map(|tool| arguments::ToolParameters::from_schema(&tool.input_schema));
-                arguments::explain_unknown_parameter(&tool, params, &provided, error)
-            })
+                other => other,
+            }
         }
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
         self.tool_router.get(name).cloned()
+    }
+
+    /// Empty on purpose: the templates name what can be read, and listing
+    /// issues or pages here would dump the tracker into a host's picker.
+    fn list_resources(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> impl std::future::Future<Output = Result<rmcp::model::ListResourcesResult, rmcp::ErrorData>>
+    + rmcp::service::MaybeSendFuture
+    + '_ {
+        std::future::ready(Ok(rmcp::model::ListResourcesResult::default()))
+    }
+
+    fn list_resource_templates(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> impl std::future::Future<
+        Output = Result<rmcp::model::ListResourceTemplatesResult, rmcp::ErrorData>,
+    > + rmcp::service::MaybeSendFuture
+    + '_ {
+        std::future::ready(Ok(
+            rmcp::model::ListResourceTemplatesResult::with_all_items(resources::templates()),
+        ))
+    }
+
+    /// Reads run as the caller, through the same credential checks as a
+    /// tool call, and render through the read tools themselves.
+    #[allow(clippy::manual_async_fn)]
+    fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        mut context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> impl std::future::Future<
+        Output = Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData>,
+    > + rmcp::service::MaybeSendFuture
+    + '_ {
+        async move {
+            let workers = tokio::runtime::Handle::current().metrics().num_workers();
+            let _permit = MCP_TOOL_PERMITS
+                .acquire_many(mcp_tool_permits_per_call(workers))
+                .await
+                .expect("MCP tool semaphore is never closed");
+            let scope = self.take_request_scope(&mut context)?;
+            let read = || async { self.read_lific_resource(&request.uri) };
+            let result = scope
+                .run(async {
+                    self.with_stdio_auth(read)
+                        .await
+                        .unwrap_or_else(|StdioAuthFailed| {
+                            Err(rmcp::ErrorData::invalid_request(
+                                StdioAuthFailed::MESSAGE,
+                                None,
+                            ))
+                        })
+                })
+                .await?;
+            Ok(result.into())
+        }
     }
 }
 
@@ -989,17 +1287,10 @@ mod tests {
         let unbound_key = crate::auth::create_api_key(&pool, "mcp-operator", None).unwrap();
         let project = {
             let conn = pool.write().unwrap();
-            crate::db::queries::settings::update(
-                &conn,
-                crate::db::queries::settings::InstanceSettingsPatch {
-                    authz_enforced: Some(true),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
             crate::db::queries::create_project(
                 &conn,
                 &crate::db::models::CreateProject {
+                    conventions: None,
                     name: "MCP Gate".into(),
                     identifier: "MGT".into(),
                     description: String::new(),
@@ -1103,7 +1394,11 @@ mod tests {
         assert!(instructions.contains("modules"));
         assert!(instructions.contains("create_plan"));
         // LIF-483: resuming starts with one briefing instead of a plan listing.
-        assert!(instructions.contains("On resume, call get_briefing(project='X', since="));
+        // LIF-490: the server keeps the cursor, so the call is always the same.
+        assert!(
+            instructions
+                .contains("Open every session with get_briefing(project='X', since='last').")
+        );
         assert!(instructions.contains("get_plan(plan='X-PLAN-1') gives a plan's full tree"));
         assert!(instructions.contains("pages for documentation"));
     }
@@ -1284,7 +1579,7 @@ mod tests {
                 )
                 .unwrap();
                 Ok(rmcp::model::CallToolResult::success(vec![
-                    rmcp::model::Content::text("ran"),
+                    rmcp::model::ContentBlock::text("ran"),
                 ]))
             }) as ToolBody
         };
@@ -1658,5 +1953,89 @@ mod surface_tests {
             undocumented.is_empty(),
             "these MCP tools are registered but never named in README.md: {undocumented:?}"
         );
+    }
+
+    /// Every tool declares whether it reads, and every write declares whether
+    /// it destroys and whether repeating it is harmless. A tool shipped
+    /// without annotations fails here instead of letting hosts guess. The
+    /// read-only set must be exactly the multi-instance proxy's, which routes
+    /// reads to the default instance, so a write cannot quietly claim to be a
+    /// read.
+    #[test]
+    fn every_tool_declares_its_annotations() {
+        let db = crate::db::open_memory().expect("test db");
+        let tools = LificMcp::new(db).tool_router.list_all();
+        assert!(tools.len() > 15);
+        for tool in tools {
+            let name = tool.name.as_ref();
+            let annotations = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has no annotations"));
+            assert_eq!(annotations.open_world_hint, Some(false), "{name}");
+            let read_only = annotations
+                .read_only_hint
+                .unwrap_or_else(|| panic!("{name} does not declare read_only_hint"));
+            assert_eq!(
+                read_only,
+                crate::cli::mcp_instances::is_readonly_tool(name),
+                "{name}"
+            );
+            if !read_only {
+                assert!(
+                    annotations.destructive_hint.is_some(),
+                    "{name} does not declare destructive_hint"
+                );
+                assert!(
+                    annotations.idempotent_hint.is_some(),
+                    "{name} does not declare idempotent_hint"
+                );
+            }
+        }
+        let db = crate::db::open_memory().expect("test db");
+        let delete = LificMcp::new(db)
+            .tool_router
+            .get("delete")
+            .and_then(|tool| tool.annotations.clone())
+            .expect("delete is annotated");
+        assert_eq!(delete.destructive_hint, Some(true));
+    }
+
+    /// Agents read `upload_attachment`'s description to decide whether a file
+    /// is worth trying, so it must name every type the upload path accepts.
+    /// A new entry in `ALLOWED_MIMES` fails here until it has a name and the
+    /// description carries it.
+    #[test]
+    fn upload_attachment_description_names_every_allowed_type() {
+        let db = crate::db::open_memory().expect("test db");
+        let tool = LificMcp::new(db)
+            .tool_router
+            .get("upload_attachment")
+            .cloned()
+            .expect("upload_attachment is registered");
+        let description = tool.description.expect("described");
+        for mime in crate::storage::ALLOWED_MIMES {
+            let name = match *mime {
+                "image/png" => "PNG",
+                "image/jpeg" => "JPEG",
+                "image/gif" => "GIF",
+                "image/webp" => "WebP",
+                "image/svg+xml" => "SVG",
+                "application/pdf" => "PDF",
+                "text/plain" => "plain text",
+                "application/zip" => "ZIP",
+                "video/mp4" => "MP4",
+                "video/webm" | "audio/webm" => "WebM",
+                "audio/ogg" => "Ogg",
+                "audio/mpeg" => "MP3",
+                "application/vnd.sqlite3" => "SQLite",
+                "application/x-hwp" => "HWP",
+                other => panic!("name {other} here and in upload_attachment's description"),
+            };
+            assert!(
+                description.contains(name),
+                "upload_attachment's description does not mention {name} ({mime})"
+            );
+        }
     }
 }

@@ -24,7 +24,7 @@ struct Setup {
 }
 
 /// The shared membership fixture (project MEM with lead, maintainer and
-/// viewer; enforcement on) plus a bot owned by the maintainer.
+/// viewer) plus a bot owned by the maintainer.
 fn setup() -> Setup {
     let (db, _admin, _lead, maintainer, _viewer, _outsider, _project_id) =
         crate::api::test_helpers::setup_membership_test();
@@ -80,6 +80,7 @@ fn list(s: &Setup, who: &models::AuthUser, filter: &str) -> String {
             assignee: Some(filter.into()),
             ..Default::default()
         }))
+        .text
     })
 }
 
@@ -87,6 +88,7 @@ fn get(s: &Setup, identifier: &str) -> String {
     as_user(&s.maintainer, || {
         s.m.get_issue(Parameters(GetIssueInput {
             identifier: identifier.into(),
+            identifiers: None,
             include_comments: Some("none".into()),
         }))
     })

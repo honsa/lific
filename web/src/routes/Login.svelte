@@ -4,7 +4,14 @@
   import { AlertTriangle, Eye, EyeOff } from "lucide-svelte";
   import { onMount } from "svelte";
 
-  let { navigate }: { navigate: (path: string) => void } = $props();
+  let {
+    navigate,
+    next = "/",
+  }: {
+    navigate: (path: string) => void;
+    /** Where to continue once signed in (the page that sent us here). */
+    next?: string;
+  } = $props();
 
   let identity = $state("");
   let password = $state("");
@@ -64,8 +71,8 @@
     const result = await login(identity, password);
 
     if (result.ok) {
-      saveSession(result.data.token);
-      navigate("/");
+      saveSession();
+      navigate(next);
     } else {
       error = result.error;
       loading = false;
@@ -79,14 +86,15 @@
 <AuthShell
   mode="login"
   {navigate}
+  {next}
   {host}
   {instanceName}
   {loginMessage}
   title="Welcome back."
   subtitle="Sign in to continue on this instance."
   mascotSrc="/LizzyReading.png"
-  mascotW={487}
-  mascotH={714}
+  mascotW={527}
+  mascotH={674}
 >
   <form onsubmit={handleSubmit} class="flex flex-col gap-5" novalidate>
     <!-- Form-level error, announced politely to screen readers. -->

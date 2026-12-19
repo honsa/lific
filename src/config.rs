@@ -108,6 +108,14 @@ pub struct Config {
     pub log: LogConfig,
     pub auth: AuthConfig,
     pub retention: RetentionConfig,
+    pub webhooks: WebhookConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// When omitted, only a local instance can reach receivers on its LAN.
+    pub allow_private_targets: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,6 +293,32 @@ pub fn is_localhost_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Per-instance ceilings on low-frequency authenticated actions.
+///
+/// These are ordinary configuration, not secrets: they live in `[server]` so
+/// an operator can raise or disable a ceiling that gets in the way on a
+/// single-user instance, without a code change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RateLimitsConfig {
+    /// Repository binding mutations (bind, unbind, merge) allowed per user per
+    /// hour. `0` disables the limit.
+    ///
+    /// The default protects a shared instance from a runaway script. First
+    /// setup is the exception: binding an existing repository to each project
+    /// is one mutation per project, so the ceiling gets in the way when
+    /// importing a large instance.
+    pub repo_binding_changes_per_hour: u32,
+}
+
+impl Default for RateLimitsConfig {
+    fn default() -> Self {
+        Self {
+            repo_binding_changes_per_hour: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
@@ -294,7 +328,8 @@ pub struct ServerConfig {
     pub port: u16,
     /// Public URL for OAuth discovery (e.g. https://your-server.example.com/lific)
     pub public_url: Option<String>,
-    /// Allowed CORS origins. If empty, allows all origins (not recommended for production).
+    /// Allowed CORS origins. Empty grants no cross-origin access in login-free
+    /// mode and allows any origin when authentication is required.
     /// Example: ["https://your-app.example.com"]
     pub cors_origins: Vec<String>,
     /// IP addresses or CIDR ranges allowed to supply client-IP proxy headers.
@@ -302,17 +337,28 @@ pub struct ServerConfig {
     /// isolated reverse-proxy addresses that cannot be reached directly.
     /// Example: ["10.0.0.0/8"]
     pub trusted_proxies: Vec<String>,
-    /// If set, exposes an authless MCP endpoint at `/mcp/<token>` that skips the
-    /// OAuth flow entirely — the path secret itself is the credential. This is an
-    /// escape hatch for clients whose OAuth connector flow is broken (notably
-    /// claude.ai web, which completes OAuth, obtains a token, then never sends the
-    /// authenticated MCP request). Treat the token like a bearer secret: anyone
-    /// with the URL gets full MCP access, so use a long random value and only
-    /// expose it over HTTPS.
-    pub mcp_path_token: Option<String>,
-    /// Username the authless `/mcp/<token>` endpoint acts as, for attribution.
-    /// Defaults to the first admin user when unset.
-    pub mcp_path_user: Option<String>,
+    /// Rate-limit ceilings for authenticated actions.
+    pub rate_limits: RateLimitsConfig,
+    /// Remember only presence so obsolete secrets never reach logs or serialized config.
+    #[serde(
+        rename = "mcp_path_token",
+        deserialize_with = "removed_setting_present",
+        skip_serializing
+    )]
+    removed_mcp_path_token: bool,
+    #[serde(
+        rename = "mcp_path_user",
+        deserialize_with = "removed_setting_present",
+        skip_serializing
+    )]
+    removed_mcp_path_user: bool,
+}
+
+fn removed_setting_present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,13 +424,23 @@ impl Default for ServerConfig {
             public_url: None,
             cors_origins: Vec::new(),
             trusted_proxies: Vec::new(),
-            mcp_path_token: None,
-            mcp_path_user: None,
+            rate_limits: RateLimitsConfig::default(),
+            removed_mcp_path_token: false,
+            removed_mcp_path_user: false,
         }
     }
 }
 
 impl ServerConfig {
+    pub fn removed_setting_warnings(&self) -> impl Iterator<Item = String> {
+        [
+            ("mcp_path_token", self.removed_mcp_path_token),
+            ("mcp_path_user", self.removed_mcp_path_user),
+        ].into_iter().filter(|(_, present)| *present).map(|(key, _)| {
+            format!("server.{key} no longer has any effect and should be removed; use /mcp with an Authorization header or OAuth")
+        })
+    }
+
     /// Validate the configured proxy ranges once during startup before request
     /// handlers use them for rate-limit and audit client-IP keys.
     pub fn trusted_proxy_ranges(&self) -> Result<Vec<crate::ratelimit::IpNetwork>, String> {
@@ -1000,6 +1056,40 @@ enabled = false
         assert!(err.to_string().contains("allow_signupp"));
     }
 
+    #[test]
+    fn removed_mcp_path_settings_load_and_warn_without_retaining_values() {
+        for key in ["mcp_path_token", "mcp_path_user"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("lific.toml");
+            std::fs::write(&path, format!("[server]\n{key} = 'SECRET_VALUE'\n")).unwrap();
+            let config = Config::load(Some(&path)).unwrap();
+            let warnings = config.server.removed_setting_warnings().collect::<Vec<_>>();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains(key));
+            assert!(warnings[0].contains("no longer has any effect and should be removed"));
+            assert!(!warnings[0].contains("SECRET_VALUE"));
+            assert!(!format!("{config:?}").contains("SECRET_VALUE"));
+            let serialized = toml::to_string(&config).unwrap();
+            assert!(!serialized.contains("mcp_path_"));
+            assert!(!serialized.contains("SECRET_VALUE"));
+        }
+        assert_eq!(
+            Config::default().server.removed_setting_warnings().count(),
+            0
+        );
+        let defaults = Config::default_toml();
+        assert!(!defaults.contains("mcp_path_"));
+    }
+
+    #[test]
+    fn accepting_removed_settings_does_not_accept_other_unknown_server_keys() {
+        let error = toml::from_str::<Config>(
+            "[server]\nmcp_path_token = 'old'\nmcp_path_user = 'old'\nunknown_setting = true\n",
+        )
+        .unwrap_err();
+        assert!(error.message().contains("unknown_setting"), "{error}");
+    }
+
     /// The whole point of the change: the permissive defaults an operator
     /// would have silently inherited are genuinely permissive, so inheriting
     /// them by accident matters.
@@ -1008,7 +1098,7 @@ enabled = false
         let d = Config::default();
         assert_eq!(d.server.host, "0.0.0.0");
         assert!(d.auth.allow_signup);
-        assert!(d.server.cors_origins.is_empty()); // empty == allow any origin
+        assert!(d.auth.required && d.server.cors_origins.is_empty()); // allows browser MCP discovery
     }
 
     #[test]
@@ -1044,6 +1134,36 @@ enabled = false
         // Explicit 0: parses, and means keep forever rather than "prune all".
         let cfg: Config = toml::from_str("[backup]\naudit_retention_days = 0\n").unwrap();
         assert_eq!(cfg.backup.audit_retention_days, Some(0));
+    }
+
+    // LIF-449: the repo-binding mutation ceiling is operator-configurable so a
+    // first-setup import of many repositories is not blocked by the default.
+    // `0` disables it.
+    #[test]
+    fn repo_binding_rate_limit_defaults_to_thirty_and_parses_from_toml() {
+        assert_eq!(
+            Config::default()
+                .server
+                .rate_limits
+                .repo_binding_changes_per_hour,
+            30
+        );
+
+        let cfg: Config =
+            toml::from_str("[server.rate_limits]\nrepo_binding_changes_per_hour = 120\n").unwrap();
+        assert_eq!(cfg.server.rate_limits.repo_binding_changes_per_hour, 120);
+
+        let cfg: Config =
+            toml::from_str("[server.rate_limits]\nrepo_binding_changes_per_hour = 0\n").unwrap();
+        assert_eq!(cfg.server.rate_limits.repo_binding_changes_per_hour, 0);
+
+        // A [server] section without the nested table keeps the default.
+        let cfg: Config = toml::from_str("[server]\nport = 1234\n").unwrap();
+        assert_eq!(cfg.server.rate_limits.repo_binding_changes_per_hour, 30);
+
+        // And the value `lific init` writes round-trips.
+        let written: Config = toml::from_str(&Config::default_toml()).unwrap();
+        assert_eq!(written.server.rate_limits.repo_binding_changes_per_hour, 30);
     }
 
     #[test]

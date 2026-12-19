@@ -40,6 +40,7 @@ fn briefing(m: &LificMcp, project: Option<&str>, since: Option<&str>, pages: &[&
         since: since.map(Into::into),
         pages: (!pages.is_empty()).then(|| pages.iter().map(|page| page.to_string()).collect()),
     }))
+    .text
 }
 
 /// Everything recorded so far moves two hours back, and the returned cursor
@@ -113,6 +114,7 @@ fn seeded() -> (LificMcp, McpTestGuard, String) {
                 ..Default::default()
             },
         ]),
+        op_key: None,
     }));
     assert!(plan.starts_with("Created"), "got: {plan}");
     page(&m, "BRF", "Canon", "The rules.");
@@ -278,6 +280,7 @@ fn a_large_project_stays_under_the_budget_and_says_what_it_trimmed() {
                 title: format!("Step {long}"),
                 ..Default::default()
             }]),
+            op_key: None,
         }));
         assert!(plan.starts_with("Created"), "got: {plan}");
     }
@@ -418,6 +421,8 @@ fn a_briefing_is_gated_like_list_issues_and_never_names_invisible_records() {
 #[test]
 fn the_budget_pass_trims_the_longest_sections_and_notes_each_cut() {
     let make = |heading: &str, lines: usize| Section {
+        key: "test",
+        items: vec![outputs::BriefingItem::default(); lines],
         heading: heading.into(),
         summary: None,
         lines: (0..lines)
@@ -428,7 +433,7 @@ fn the_budget_pass_trims_the_longest_sections_and_notes_each_cut() {
         more: format!("more_{heading}()"),
     };
     let mut sections = vec![make("short", 2), make("long", 40), make("middle", 20)];
-    let out = fit_to_budget("header\n", &mut sections).unwrap();
+    let out = fit_to_budget("header\n", "", &mut sections).unwrap();
 
     assert!(
         out.chars().count() <= BUDGET_CHARS,
@@ -442,6 +447,15 @@ fn the_budget_pass_trims_the_longest_sections_and_notes_each_cut() {
         sections[1].lines.len(),
         sections[2].lines.len()
     );
+    // LIF-563: the structured items are cut with the lines they describe.
+    for section in &sections {
+        assert_eq!(
+            section.items.len(),
+            section.lines.len(),
+            "{}",
+            section.heading
+        );
+    }
     assert!(!out.contains("more_short"), "{out}");
     assert!(
         out.contains(&format!(
@@ -596,60 +610,178 @@ fn a_next_step_linked_into_an_invisible_project_is_not_named() {
     assert!(out.contains("Mirror it [FGN-1]"), "{out}");
 }
 
-/// Review fix: the advertised cursor used to be the briefing's own second,
-/// read back with a strict `>` against one-second timestamps, so a change
-/// written later in that same second was never reported by any briefing.
+// ── since='last' (LIF-490) ──────────────────────────────────────────
+
+fn comment(m: &LificMcp, identifier: &str, content: &str) {
+    let added = m.add_comment(Parameters(AddCommentInput {
+        kind: Default::default(),
+        identifier: identifier.into(),
+        content: content.into(),
+        op_key: None,
+    }));
+    assert!(!added.starts_with("Error"), "got: {added}");
+}
+
+/// Two briefings in a row: the second reports exactly what happened in
+/// between, with who did it, and nothing from before the first. Both run in
+/// the same second, which a timestamp cursor could not tell apart.
 #[test]
-fn a_change_in_the_same_second_as_the_briefing_is_reported_next_time() {
-    let (m, _guard) = mcp();
-    seed_project(&m, "Cursor", "CSR");
-    issue(&m, "CSR", "Before", "todo", "none");
-    m.write(|conn| {
-        conn.execute_batch(
-            "UPDATE audit_log SET ts = '2026-06-01 11:00:00';
-             UPDATE issues SET created_at = '2026-06-01 11:00:00';",
-        )?;
-        Ok(())
-    })
-    .unwrap();
+fn since_last_reports_only_the_changes_after_the_callers_previous_briefing() {
+    let (m, _admin, lead, _maintainer, viewer, _non_member, _project_id, _guard) =
+        setup_membership_mcp();
+    as_user(&lead, || {
+        issue(&m, "MEM", "Before the first briefing", "todo", "high");
+        String::new()
+    });
 
-    // Taken half-way through 12:00:00.
-    let taken_at = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00.500Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    let first = m
-        .get_briefing_at(
-            GetBriefingInput {
-                project: Some("CSR".into()),
-                ..Default::default()
-            },
-            taken_at,
-        )
-        .unwrap();
-    let cursor = first
-        .split("Resume later with since='")
-        .nth(1)
-        .and_then(|rest| rest.split('\'').next())
-        .unwrap_or_else(|| panic!("no cursor in {first}"))
-        .to_string();
-
-    // Written after the briefing, in the same second.
-    issue(&m, "CSR", "Same second", "todo", "none");
-    m.write(|conn| {
-        conn.execute(
-            "UPDATE issues SET created_at = '2026-06-01 12:00:00' WHERE title = 'Same second'",
-            [],
-        )?;
-        Ok(())
-    })
-    .unwrap();
-
-    let next = briefing(&m, Some("CSR"), Some(&cursor), &[]);
+    let first = as_user(&viewer, || briefing(&m, Some("MEM"), Some("last"), &[]));
     assert!(
-        next.contains("new CSR-2"),
-        "cursor {cursor} lost it:\n{next}"
+        first.contains("No earlier briefing of MEM for you to resume from"),
+        "{first}"
     );
-    assert!(!next.contains("new CSR-1"), "{next}");
+    assert!(!first.contains("## Since"), "{first}");
+    assert!(first.contains("Resume later with since='last'."), "{first}");
+
+    as_user(&lead, || {
+        issue(&m, "MEM", "Between briefings", "backlog", "low");
+        set_status(&m, "MEM-1", "active");
+        comment(&m, "MEM-1", "Picked this up.\nMore detail below.");
+        String::new()
+    });
+
+    let second = as_user(&viewer, || briefing(&m, Some("MEM"), Some("last"), &[]));
+    let changes = section(&second, "Since your last briefing (");
+    let by = format!(" by @{}", lead.username);
+    assert!(
+        changes
+            .contains("Issues created 1, closed 0, otherwise moved 1. Pages edited 0. Comments 1."),
+        "{changes}"
+    );
+    assert!(
+        changes.contains(&format!(
+            "new MEM-2 | backlog | low | Between briefings{by}"
+        )),
+        "{changes}"
+    );
+    assert!(
+        changes.contains(&format!(
+            "moved MEM-1 todo -> active{by} | Before the first briefing"
+        )),
+        "{changes}"
+    );
+    assert!(
+        changes.contains(&format!("comment on MEM-1{by}: Picked this up.")),
+        "{changes}"
+    );
+    assert!(
+        !changes.contains("More detail"),
+        "first line only: {changes}"
+    );
+    assert!(!changes.contains("new MEM-1"), "{changes}");
+
+    // Nothing happened since the second briefing.
+    let third = as_user(&viewer, || briefing(&m, Some("MEM"), Some("last"), &[]));
+    assert!(!third.contains("## Since"), "{third}");
+    assert!(
+        third.contains("No changes since your last briefing ("),
+        "{third}"
+    );
+}
+
+/// The cursor belongs to the caller and the project: one person's briefing
+/// does not use up another's changes, nor one project's another's.
+#[test]
+fn each_caller_and_project_keeps_its_own_cursor() {
+    let (m, admin, lead, _maintainer, viewer, _non_member, _project_id, _guard) =
+        setup_membership_mcp();
+    as_user(&admin, || {
+        seed_project(&m, "Other", "OTH");
+        String::new()
+    });
+    for user in [&viewer, &lead] {
+        as_user(user, || briefing(&m, Some("MEM"), Some("last"), &[]));
+    }
+    as_user(&admin, || briefing(&m, Some("OTH"), Some("last"), &[]));
+
+    as_user(&lead, || {
+        issue(&m, "MEM", "Fresh", "todo", "none");
+        String::new()
+    });
+
+    // The lead looks first; the viewer's cursor is untouched by that.
+    let lead_view = as_user(&lead, || briefing(&m, Some("MEM"), Some("last"), &[]));
+    assert!(lead_view.contains("new MEM-1"), "{lead_view}");
+    let viewer_view = as_user(&viewer, || briefing(&m, Some("MEM"), Some("last"), &[]));
+    assert!(viewer_view.contains("new MEM-1"), "{viewer_view}");
+
+    // A briefing of another project neither reports nor consumes MEM's.
+    let other = as_user(&admin, || briefing(&m, Some("OTH"), Some("last"), &[]));
+    assert!(!other.contains("MEM-1"), "{other}");
+    let admin_first = as_user(&admin, || briefing(&m, Some("MEM"), Some("last"), &[]));
+    assert!(
+        admin_first.contains("No earlier briefing of MEM for you to resume from"),
+        "{admin_first}"
+    );
+}
+
+/// A briefing without `since`, or with a timestamp, still moves the cursor:
+/// `since='last'` means the caller's last briefing of any kind.
+#[test]
+fn any_briefing_moves_the_cursor_and_a_timestamp_since_also_names_actors() {
+    let (m, _admin, lead, _maintainer, viewer, _non_member, _project_id, _guard) =
+        setup_membership_mcp();
+    as_user(&viewer, || briefing(&m, Some("MEM"), None, &[]));
+    as_user(&lead, || {
+        issue(&m, "MEM", "Seen by a timestamp", "todo", "none");
+        comment(&m, "MEM-1", "First note");
+        String::new()
+    });
+
+    let by_time = as_user(&viewer, || {
+        briefing(&m, Some("MEM"), Some("2000-01-01"), &[])
+    });
+    let changes = section(&by_time, "Since 2000-01-01 00:00:00 UTC");
+    assert!(
+        changes.contains(&format!(
+            "comment on MEM-1 by @{}: First note",
+            lead.username
+        )),
+        "{changes}"
+    );
+
+    let resumed = as_user(&viewer, || briefing(&m, Some("MEM"), Some("last"), &[]));
+    assert!(!resumed.contains("## Since"), "already reported: {resumed}");
+}
+
+/// Changes to deleted records and to other projects stay out of the section.
+#[test]
+fn since_last_skips_deleted_records_and_other_projects() {
+    let (m, admin, lead, _maintainer, viewer, _non_member, _project_id, _guard) =
+        setup_membership_mcp();
+    as_user(&admin, || {
+        seed_project(&m, "Other", "OTH");
+        String::new()
+    });
+    as_user(&viewer, || briefing(&m, Some("MEM"), Some("last"), &[]));
+    as_user(&lead, || {
+        issue(&m, "MEM", "Short lived", "todo", "none");
+        String::new()
+    });
+    as_user(&admin, || {
+        issue(&m, "OTH", "Elsewhere", "todo", "none");
+        comment(&m, "OTH-1", "Not yours");
+        let deleted = m.delete(Parameters(DeleteInput {
+            resource_type: "issue".into(),
+            identifier: "MEM-1".into(),
+            project: None,
+        }));
+        assert!(!deleted.starts_with("Error"), "got: {deleted}");
+        String::new()
+    });
+
+    let out = as_user(&viewer, || briefing(&m, Some("MEM"), Some("last"), &[]));
+    assert!(!out.contains("## Since"), "{out}");
+    assert!(!out.contains("OTH-1"), "{out}");
 }
 
 /// Review fix: sections used to read the first 100 rows by priority and only
@@ -719,4 +851,445 @@ fn excluded_rows_ahead_of_an_eligible_issue_do_not_hide_it() {
     assert!(!blocked.contains("Closed"), "{blocked}");
     // A count cut short by the scan says so rather than posing as exact.
     section(&out, "Active (100+)");
+}
+
+// ── LIF-491: the human queue ─────────────────────────────────────────
+
+fn human_issue(m: &LificMcp, project: &str, title: &str, status: &str, due: Option<&str>) {
+    let created = m.create_issue(Parameters(CreateIssueInput {
+        project: Some(project.into()),
+        title: title.into(),
+        status: Some(status.into()),
+        target_date: due.map(Into::into),
+        assignees: Some(vec!["human".into()]),
+        ..Default::default()
+    }));
+    assert!(created.starts_with("Created"), "got: {created}");
+}
+
+fn blocks(m: &LificMcp, source: &str, target: &str) {
+    let linked = m.link_issues(Parameters(LinkIssuesInput {
+        source: source.into(),
+        target: target.into(),
+        relation_type: "blocks".into(),
+        ..Default::default()
+    }));
+    assert!(!linked.starts_with("Error"), "got: {linked}");
+}
+
+#[test]
+fn the_briefing_opens_with_the_human_queue_ranked_by_blocking_then_due_then_age() {
+    let (m, _guard) = mcp();
+    seed_project(&m, "Queue A", "HQA");
+    seed_project(&m, "Queue B", "HQB");
+    human_issue(&m, "HQA", "Sign the lease", "todo", None); // HQA-1
+    human_issue(&m, "HQA", "Renew domain", "todo", None); // HQA-2
+    human_issue(&m, "HQA", "Pick a logo", "backlog", Some("2026-11-20")); // HQA-3
+    issue(&m, "HQA", "Agent work", "todo", "high"); // HQA-4
+    human_issue(&m, "HQA", "Call the bank", "todo", None); // HQA-5
+    human_issue(&m, "HQA", "Already handled", "done", None); // HQA-6
+    issue(&m, "HQA", "Agent blocker", "todo", "low"); // HQA-7
+    human_issue(&m, "HQB", "Renew  Domain", "todo", Some("2026-12-01")); // HQB-1
+    human_issue(&m, "HQB", "Approve budget", "active", None); // HQB-2
+    issue(&m, "HQB", "Spend it", "todo", "medium"); // HQB-3
+    issue(&m, "HQB", "Report it", "backlog", "medium"); // HQB-4
+    issue(&m, "HQB", "Shipped", "done", "medium"); // HQB-5
+    blocks(&m, "HQB-2", "HQB-3");
+    blocks(&m, "HQB-2", "HQB-4");
+    // A closed issue is no longer held up, so it does not count.
+    blocks(&m, "HQB-2", "HQB-5");
+    blocks(&m, "HQA-2", "HQA-4");
+    // An agent's blocker is not in the queue at all.
+    blocks(&m, "HQA-7", "HQA-1");
+    // Older than HQA-1 despite the later sequence.
+    m.write(|conn| {
+        conn.execute(
+            "UPDATE issues SET created_at = datetime('now', '-3 days'), seq = seq + 1000000
+              WHERE sequence = 5 AND project_id = (SELECT id FROM projects WHERE identifier = 'HQA')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let out = briefing(&m, Some("HQA"), None, &[]);
+    let first = out.find("\n## ").expect("a section");
+    assert!(
+        out[first..].starts_with("\n## Human queue (6), every project"),
+        "the queue leads: {out}"
+    );
+    let queue = section(&out, "Human queue");
+    assert!(queue.contains("By project: HQA 4, HQB 2."), "{queue}");
+    let order: Vec<&str> = queue
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .map(|line| line.split(" | ").next().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        ["HQB-2", "HQA-2", "HQA-3", "HQB-1", "HQA-5", "HQA-1"],
+        "{queue}"
+    );
+    assert!(
+        queue.contains("- HQB-2 | active | none | Approve budget | for human | blocks 2 | opened "),
+        "{queue}"
+    );
+    assert!(
+        queue.contains(
+            "- HQA-3 | backlog | none | Pick a logo | for human | due 2026-11-20 | opened "
+        ),
+        "{queue}"
+    );
+    let line = |id: &str| {
+        queue
+            .lines()
+            .find(|line| line.starts_with(&format!("- {id} ")))
+            .unwrap()
+    };
+    assert!(
+        line("HQA-2").starts_with("- HQA-2 | todo | none | Renew domain | for human | blocks 1 |")
+            && line("HQA-2").ends_with(" | possible duplicate of HQB-1"),
+        "{queue}"
+    );
+    assert!(
+        line("HQB-1").contains(" | due 2026-12-01 | ")
+            && line("HQB-1").ends_with(" | possible duplicate of HQA-2"),
+        "{queue}"
+    );
+    let plain = queue
+        .lines()
+        .find(|line| line.starts_with("- HQA-1 "))
+        .unwrap();
+    assert!(
+        plain.starts_with("- HQA-1 | todo | none | Sign the lease | for human | opened ")
+            && plain.matches(" | ").count() == 5,
+        "a non-blocking undated item carries only its opened day: {plain}"
+    );
+    assert!(
+        queue.contains("- HQA-5 | todo | none | Call the bank | for human | opened "),
+        "{queue}"
+    );
+    assert!(!queue.contains("Already handled"), "{queue}");
+    assert!(!queue.contains("Agent"), "{queue}");
+}
+
+#[test]
+fn the_human_queue_names_people_and_is_omitted_when_empty() {
+    let (m, _guard) = mcp();
+    seed_project(&m, "Quiet", "QUI");
+    issue(&m, "QUI", "Agent work", "todo", "high");
+    let out = briefing(&m, Some("QUI"), None, &[]);
+    assert!(!out.contains("Human queue"), "{out}");
+
+    let created = m.create_issue(Parameters(CreateIssueInput {
+        project: Some("QUI".into()),
+        title: "Only the admin can".into(),
+        assignees: Some(vec!["me".into()]),
+        ..Default::default()
+    }));
+    assert!(created.starts_with("Created"), "got: {created}");
+    let out = briefing(&m, Some("QUI"), None, &[]);
+    let queue = section(&out, "Human queue (1)");
+    assert!(queue.contains("Only the admin can | for @"), "{queue}");
+}
+
+#[test]
+fn the_human_queue_leaves_out_projects_the_caller_cannot_view() {
+    let (m, _admin, lead, _maintainer, viewer, _non_member, _project_id, _guard) =
+        setup_membership_mcp();
+    let created = as_user(&lead, || {
+        m.create_issue(Parameters(CreateIssueInput {
+            project: Some("MEM".into()),
+            title: "Shared chore".into(),
+            assignees: Some(vec!["human".into()]),
+            ..Default::default()
+        }))
+    });
+    assert!(created.starts_with("Created"), "got: {created}");
+    {
+        let conn = m.db.write().unwrap();
+        let foreign = queries::create_project(
+            &conn,
+            &models::CreateProject {
+                name: "Foreign".into(),
+                identifier: "FGN".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hidden = queries::create_issue(
+            &conn,
+            &models::CreateIssue {
+                project_id: foreign.id,
+                title: "Shared chore".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO issue_assignees (issue_id, user_id) VALUES (?1, NULL)",
+            [hidden.id],
+        )
+        .unwrap();
+    }
+
+    let out = as_user(&viewer, || briefing(&m, Some("MEM"), None, &[]));
+    let queue = section(&out, "Human queue (1)");
+    assert!(
+        queue.contains("MEM-1 | backlog | none | Shared chore | for human | opened "),
+        "{queue}"
+    );
+    assert!(!out.contains("FGN"), "{out}");
+    assert!(!queue.contains("duplicate"), "{queue}");
+}
+
+/// Pin `updated_at` without the bump triggers undoing it (they skip a row
+/// whose `seq` changes in the same statement).
+fn touch_at(m: &LificMcp, identifier: &str, updated_at: &str) {
+    let sequence: i64 = identifier.rsplit('-').next().unwrap().parse().unwrap();
+    m.write(|conn| {
+        conn.execute(
+            "UPDATE issues SET updated_at = ?1, seq = seq + 1000000 WHERE sequence = ?2",
+            rusqlite::params![updated_at, sequence],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn briefing_at(m: &LificMcp, project: &str, now: &str) -> String {
+    let now = chrono::DateTime::parse_from_rfc3339(now)
+        .unwrap()
+        .with_timezone(&Utc);
+    m.get_briefing_at(
+        GetBriefingInput {
+            project: Some(project.into()),
+            ..Default::default()
+        },
+        now,
+        &mut ReadLog::new("get_briefing"),
+    )
+    .unwrap()
+    .0
+}
+
+/// LIF-492: an active issue idle past the threshold leaves the Active section
+/// for its own, every active row says how long it has been idle, and the
+/// threshold is the instance setting.
+#[test]
+fn idle_active_issues_are_reported_as_stale() {
+    let (m, _guard) = mcp();
+    seed_project(&m, "Stale", "STL");
+    issue(&m, "STL", "Being worked", "active", "high");
+    issue(&m, "STL", "Claimed and left", "active", "medium");
+    issue(&m, "STL", "Old todo", "todo", "low");
+    touch_at(&m, "STL-1", "2026-11-05 07:00:00");
+    touch_at(&m, "STL-2", "2026-10-20 08:00:00");
+    touch_at(&m, "STL-3", "2026-01-01 00:00:00");
+
+    let out = briefing_at(&m, "STL", "2026-11-06T12:00:00Z");
+    let active = section(&out, "Active (1)");
+    assert!(active.contains("STL-1"), "{active}");
+    assert!(active.contains("| idle 1d"), "{active}");
+    assert!(!active.contains("STL-2"), "{active}");
+
+    let stale = section(&out, "Stale active (1)");
+    assert!(stale.contains("untouched for 3+ days"), "{stale}");
+    assert!(stale.contains("STL-2"), "{stale}");
+    assert!(stale.contains("| idle 17d"), "{stale}");
+    assert!(!stale.contains("STL-3"), "a todo is never stale: {stale}");
+
+    // A longer threshold makes the same issue current again.
+    m.write(|conn| {
+        queries::settings::update(
+            conn,
+            queries::settings::InstanceSettingsPatch {
+                stale_active_days: Some(30),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    let out = briefing_at(&m, "STL", "2026-11-06T12:00:00Z");
+    assert!(section(&out, "Active (2)").contains("STL-2"), "{out}");
+    assert!(!out.contains("Stale active"), "{out}");
+}
+
+// ── Needs triage (LIF-495) ──────────────────────────────────────────
+
+fn module(m: &LificMcp, project: &str, name: &str, status: &str) {
+    let created = m.manage_resource(Parameters(ManageResourceInput {
+        resource_type: "module".into(),
+        action: "create".into(),
+        project: Some(project.into()),
+        name: Some(name.into()),
+        status: Some(status.into()),
+        ..Default::default()
+    }));
+    assert!(created.starts_with("Created"), "got: {created}");
+}
+
+fn issue_in_module(m: &LificMcp, project: &str, title: &str, status: &str, module: &str) {
+    let created = m.create_issue(Parameters(CreateIssueInput {
+        project: Some(project.into()),
+        title: title.into(),
+        status: Some(status.into()),
+        module: Some(module.into()),
+        ..Default::default()
+    }));
+    assert!(created.starts_with("Created"), "got: {created}");
+}
+
+fn plan(m: &LificMcp, project: &str, title: &str, steps: &[(&str, bool)]) {
+    let created = m.create_plan(Parameters(CreatePlanInput {
+        project: Some(project.into()),
+        title: title.into(),
+        anchor_issue: None,
+        steps: Some(
+            steps
+                .iter()
+                .map(|(title, done)| PlanStepInput {
+                    title: (*title).into(),
+                    done: Some(*done),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        op_key: None,
+    }));
+    assert!(created.starts_with("Created"), "got: {created}");
+}
+
+/// A briefing taken `days` from now, so everything recorded so far is that
+/// old without rewriting timestamps the update triggers would restore.
+fn briefing_in_days(m: &LificMcp, project: &str, days: i64) -> String {
+    m.get_briefing_at(
+        GetBriefingInput {
+            project: Some(project.into()),
+            ..Default::default()
+        },
+        Utc::now() + chrono::Duration::days(days),
+        &mut ReadLog::new("get_briefing"),
+    )
+    .unwrap_or_else(|error| panic!("briefing failed: {error}"))
+    .0
+}
+
+fn bullets(section: &str) -> Vec<&str> {
+    section
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect()
+}
+
+#[test]
+fn the_briefing_ends_with_idle_plans_and_modules_without_open_work_capped_with_counts() {
+    let (m, _guard) = mcp();
+    seed_project(&m, "Triage", "TRI");
+    plan(
+        &m,
+        "TRI",
+        "Stalled one",
+        &[("Start", true), ("Finish", false)],
+    ); // TRI-PLAN-1
+    plan(&m, "TRI", "Stalled two", &[("Only", false)]); // TRI-PLAN-2
+    plan(&m, "TRI", "Stalled three", &[]); // TRI-PLAN-3
+    plan(&m, "TRI", "Stalled four", &[("Later", false)]); // TRI-PLAN-4
+    plan(&m, "TRI", "Recently stepped", &[("Touched", false)]); // TRI-PLAN-5
+    plan(&m, "TRI", "Archived long ago", &[]); // TRI-PLAN-6
+    let archived = m.update_plan_step(Parameters(UpdatePlanStepInput {
+        plan: "TRI-PLAN-6".into(),
+        status: Some("archived".into()),
+        ..Default::default()
+    }));
+    assert!(!archived.starts_with("Error"), "got: {archived}");
+    // Step edits leave plans.updated_at alone; they still count as activity.
+    m.write(|conn| {
+        conn.execute(
+            "UPDATE plan_steps SET edited_at = datetime('now', '+50 days')
+              WHERE title = 'Touched'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    module(&m, "TRI", "Alpha", "active");
+    module(&m, "TRI", "Bravo", "active");
+    module(&m, "TRI", "Charlie", "active");
+    module(&m, "TRI", "Delta", "active");
+    module(&m, "TRI", "Busy", "active");
+    module(&m, "TRI", "Parked", "paused");
+    issue_in_module(&m, "TRI", "Shipped", "done", "Alpha");
+    issue_in_module(&m, "TRI", "Dropped", "cancelled", "Alpha");
+    issue_in_module(&m, "TRI", "Still going", "todo", "Busy");
+
+    let out = briefing_in_days(&m, "TRI", 60);
+    assert!(out.chars().count() <= BUDGET_CHARS, "{out}");
+    let triage = section(&out, "Needs triage (8)");
+    assert!(
+        out.trim_end().ends_with(triage.trim_end()),
+        "triage is the last section:\n{out}"
+    );
+    assert!(
+        triage.contains(
+            "Active plans idle 30+ days: 4. Active modules with no open issues: 4. Finish, archive or close each."
+        ),
+        "{triage}"
+    );
+
+    let lines = bullets(triage);
+    assert_eq!(lines.len(), 6, "three of each kind: {triage}");
+    assert!(
+        lines[0].starts_with("- plan TRI-PLAN-1 Stalled one (1/2 done), idle since "),
+        "{triage}"
+    );
+    assert!(
+        lines[1].starts_with("- plan TRI-PLAN-2 Stalled two (0/1 done)"),
+        "{triage}"
+    );
+    assert!(
+        lines[2].starts_with("- plan TRI-PLAN-3 Stalled three (0/0 done)"),
+        "{triage}"
+    );
+    assert_eq!(
+        &lines[3..],
+        [
+            "- module Alpha, 2 closed issues",
+            "- module Bravo, no issues",
+            "- module Charlie, no issues",
+        ],
+        "{triage}"
+    );
+    assert!(
+        triage.contains(
+            "(+2 more: list_resources(resource_type='plan', project='TRI') and list_resources(resource_type='module', project='TRI'))"
+        ),
+        "{triage}"
+    );
+    for absent in ["Recently stepped", "Archived long ago", "Busy", "Parked"] {
+        assert!(!triage.contains(absent), "{absent} listed: {triage}");
+    }
+}
+
+#[test]
+fn a_fresh_plan_is_not_triage_and_an_empty_module_is() {
+    let (m, _guard) = mcp();
+    seed_project(&m, "Fresh", "FRS");
+    plan(&m, "FRS", "Just started", &[("Begin", false)]);
+    module(&m, "FRS", "Empty", "active");
+
+    let today = briefing(&m, Some("FRS"), None, &[]);
+    let triage = section(&today, "Needs triage (1)");
+    assert!(triage.contains("plans idle 30+ days: 0."), "{triage}");
+    assert_eq!(bullets(triage), ["- module Empty, no issues"], "{triage}");
+
+    // Twenty-nine days on, the plan is still not idle; thirty-one, it is.
+    let soon = briefing_in_days(&m, "FRS", 29);
+    assert!(!soon.contains("Just started (0/1 done), idle"), "{soon}");
+    let later = briefing_in_days(&m, "FRS", 31);
+    assert!(
+        section(&later, "Needs triage (2)").contains("- plan FRS-PLAN-1 Just started (0/1 done)"),
+        "{later}"
+    );
 }

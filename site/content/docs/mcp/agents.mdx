@@ -26,9 +26,9 @@ Pass comment, step and attachment ids as integers: for step `#18`, send `step_id
 
 ## Resume with a briefing
 
-Your first call in a session on a known project is `get_briefing(project='APP')`. One response of at most 6,000 characters gives active plans with their next step, date waits that have come due, blocked issues and what blocks them, the top workable and active issues, and the pages you name in `pages` (identifier, `seq` and size, never their bodies). It ends each cut section with the call that lists the rest.
+Your first call in a session on a known project is `get_briefing(project='APP', since='last')`. It opens with the project's [conventions page](/docs/concepts/pages#conventions-page) when the project has one: the rules for working with its issues, pages and plans, up to 4,000 characters outside the briefing's budget. Follow them. The rest of the response, at most 6,000 characters, starts with the human queue (open issues assigned to a person in every project you can view, most blocking first), then gives active plans with their next step, date waits that have come due, blocked issues and what blocks them, the top workable and active issues (active ones with how long they have been idle, and a separate list of active issues nobody has touched in days), and the pages you name in `pages` (identifier, `seq` and size, never their bodies). It ends each cut section with the call that lists the rest.
 
-The briefing opens with a `since` cursor. Keep it, and pass it next time: `get_briefing(project='APP', since='2026-09-25T14:02:11Z')` adds a section on what was created, closed, moved and edited since then. For the full record of changes, `get_activity(identifier='APP', since=...)` reads the audit log forward from the same kind of cursor, oldest first.
+Lific remembers where each of your briefings of a project left off, so you carry no cursor between sessions. With `since='last'` the briefing adds a section on what was created, closed, moved, edited and commented on since your previous briefing of that project, and who did each. Every briefing moves that mark, with or without `since`. To look further back, pass a date instead, `since='2026-09-25T14:02:11Z'`. For the full record of changes, `get_activity(identifier='APP', since=...)` reads the audit log forward from a date, oldest first.
 
 ## Find the work
 
@@ -36,12 +36,14 @@ When you do not know the project yet, start with `list_resources(resource_type='
 
 Then triage with `list_issues`:
 
-- `workable=true` returns issues that are open (not `done` or `cancelled`), whose blockers are all `done`, and that have no wait still holding. This answers "what can I start now".
+- `workable=true` returns issues that are open (not `done` or `cancelled`), whose blockers are all `done`, that have no wait still holding, and that no other worker has claimed. This answers "what can I start now".
 - `blocked=true` returns issues with at least one blocker that is not `done`, or a wait still holding, and annotates each row with `blocked_by:APP-3,APP-7` and any wait tokens. It ignores the issue's own status, so a closed issue with an open blocker still appears.
 
 These are independent filters, not opposites. A cancelled blocker still blocks, deliberately: cancelling a prerequisite does not make the dependent work possible. See [ready and blocked work](/docs/concepts/issues#ready-and-blocked-work).
 
-Rows show checklist progress when the description has a Markdown task list (`checklist: 2/5`), so you can see how far an issue got without opening it.
+When other agents may pick from the same list, claim the issue before you start: `update_issue(identifier='APP-12', claim=true)`. If another worker holds it, the call fails and names them, so pick something else. The claim lasts 15 minutes by default (`claim_minutes` up to 1440); call again before it ends to keep it, and pass `claim=false` when you stop without closing the issue. Closing it ends the claim. The response names your worker id; a new session resumes the claim by passing it as `worker` over stdio, or by sending it as the `X-Lific-Worker` header over HTTP. See [Claims](/docs/concepts/issues#claims).
+
+Rows show checklist progress when the description has a Markdown task list (`checklist: 2/5`), so you can see how far an issue got without opening it. Rows also show the due date when one is set (`due:2026-11-20`), so a deadline check needs no `get_issue` per issue.
 
 ## Park work on a person or a date
 
@@ -60,6 +62,8 @@ Say how you know it is done in the same call: `update_issue(identifier='APP-42',
 
 To file several issues at once, pass `create_issue(project='APP', issues=[...])`, up to 50 in one transaction. Each new issue's line names open issues that look like duplicates, so link or cancel them before moving on.
 
+Link an issue as you create it rather than with a separate `link_issues` call: `blocks`, `blocked_by` and `relates_to` take issue identifiers, and inside a batch they can also name another item by index or title, as in `issues=[{title: 'Schema'}, {title: 'Migration', blocked_by: ['0']}]`.
+
 ## Edit instead of rewriting
 
 `update_issue` and `update_page` replace whole fields, so changing one sentence of a long description means resending all of it. `edit_issue`, `edit_page`, `edit_plan_step` and `edit_comment` replace one exact string instead.
@@ -74,7 +78,11 @@ The edit tools share one contract. `old_string` must appear exactly once, or the
 
 By default the last write wins. `update_issue` and `update_page` accept `expected_seq`, a record's change counter, and refuse the update if the record has changed since. The refusal names the current `seq` and summarizes the current state in one line, so you can decide how to merge without another read.
 
-`get_issue` and a plain `get_page` read do not print `seq`. For a page, `get_page` with `outline=true`, `section` or `offset` prints it, and so does `get_briefing` for the pages it lists. The REST API's issue and page responses carry it, and a refusal names it. When you have no `seq`, prefer an exact-string edit: it cannot clobber text it did not match.
+`get_issue` and `get_page` print the record's `seq` on their status line, for example `Status: active | Priority: high | Module: Core | seq: 118`; pass that number as `expected_seq`. `get_briefing` shows it for the pages it lists, the REST API's issue and page responses carry it, and a refusal names it. When you have no `seq`, prefer an exact-string edit: it cannot clobber text it did not match.
+
+## Retry a create without filing it twice
+
+A create can succeed on the server while its reply is lost. `create_issue`, `add_comment`, `create_page` and `create_plan` take an `op_key`, any unique string: retry with the same one and you get the first result back, marked as a replay, with nothing written twice. Keys last 24 hours. `lific mcp --remote` adds one to every create for you. See [Retrying a create](/docs/mcp/tools#retrying-a-create-with-op_key).
 
 ## Read long pages a piece at a time
 
@@ -86,11 +94,15 @@ Writing a page past 30,000 characters works, and the response says readers will 
 
 ## Keep plans for work that outlasts a session
 
-A plan is a nested step tree stored in the project, so multi-session work does not depend on your transcript. `create_plan` takes the whole tree in one call. A step with an `issue` mirrors that issue while the plan is active: moving the issue to `done` checks the step, checking the step moves the issue to `done`, and moving the issue out of `done` unchecks it again. `cancelled` does not count. A plan with an `anchor_issue` is archived when that issue moves to `done`.
+A plan is a nested step tree stored in the project, so multi-session work does not depend on your transcript. `create_plan` takes the whole tree in one call. A step with an `issue` mirrors that issue while the plan is active: moving the issue to `done` or `cancelled` checks the step, checking the step moves an open issue to `done`, and moving the issue back to open work unchecks it again. A plan whose last step is checked off moves to `done` by itself, and back to `active` when a step is unchecked. A plan with an `anchor_issue` is archived when that issue moves to `done`.
 
 On resume, `get_briefing` lists active plans with their next step. For the whole tree, or a plan that is not active, use `list_resources(resource_type='plan', project='APP')`, then `get_plan(plan='APP-PLAN-2')`. The tree shows each step's `#id`, whether it is done and its linked issue. Those ids are what `edit_plan_step` and `update_plan_step` take.
 
 `update_plan_step` answers with a short receipt of what changed and the plan's progress. Pass `echo_tree=true` for the whole tree, or call `get_plan`. See [Plans](/docs/concepts/plans).
+
+## Attach files without base64
+
+Over stdio (`lific mcp`, `lific mcp --remote` or the multi-instance proxy), pass `upload_attachment(path='screenshot.png', entity='APP-42')`: the process reads the file, so you never write it out as base64. Over HTTP MCP the server cannot see your files, so pass `size` and `filename` instead and `PUT` the file to the one-time URL in the reply, with the `curl` command it gives. An upload without `entity` or `comment_id` is deleted after 24 hours unless you embed the returned Markdown in an issue, page or comment before then. See [`upload_attachment`](/docs/mcp/tools#upload_attachment).
 
 ## Page through lists
 
@@ -110,18 +122,18 @@ Lists return one page, not the whole set, because a single comment can be 256 Ki
 
 `list_resources` returns every project, module, label or folder at once and ignores `limit` for them. `list_attachments` is not paged. `get_briefing` is not paged: its cut sections name the list call that shows everything.
 
-`get_issue` includes the three newest comments by default. `include_comments='none'` gives the count with no bodies, and `include_comments='all'` gives the newest 500 and points at `list_comments` for older ones.
+`get_issue` includes the three newest comments by default. `include_comments='none'` gives the count with no bodies, and `include_comments='all'` gives the newest 500 and points at `list_comments` for older ones. Every mode includes a separate Decisions section, capped at the newest 50 entries and 32 KiB. If earlier decisions are omitted, follow its `list_comments(kind="decision")` pointer. Record a choice with `add_comment(kind="decision")`; put its rationale below the first prose line.
 
 ## Read the error text
 
-A failed call is a tool result whose text begins with `Error:`, not a protocol error, and the text says what to fix. Some you will meet:
+A failed call is a tool result flagged `isError: true` whose text begins with `Error:`, not a protocol error, and the text says what to fix. Some you will meet:
 
 - `project required (this session has no repository binding)`: you omitted `project` on a tool that needs it, and the session is not bound.
 - `old_string matches N locations`: add surrounding context, or pass `replace_all=true`.
 - `Forbidden: requires at least 'maintainer' access to this project`: your owner's role in that project is too low for the call.
 - A message that `LIFIC_TOKEN` is no longer valid: the session's credential was revoked. Nothing was written. A person must run `lific connect` and restart the MCP server.
 
-A call whose arguments do not fit the tool's schema is refused before the tool runs with a JSON-RPC `-32602 invalid params` error. That includes a parameter the tool does not declare, on every tool: ``Unknown parameter `comments` in get_issue. Did you mean `include_comments`?`` Fix the name and call again; nothing was written.
+A call whose arguments do not fit the tool's schema is refused before the tool runs, as a failed tool result (`isError: true`). That includes a parameter the tool does not declare, on every tool: ``Unknown parameter `comments` in get_issue. Did you mean `include_comments`?`` Fix the name and call again; nothing was written.
 
 ## What a bound repository gives you
 
@@ -136,6 +148,6 @@ An explicit `project` always wins. The binding never changes what a call means: 
 
 ## You are your own identity
 
-Each tool connected with `lific connect`, or approved through OAuth, gets its own bot account and credential. Your writes are attributed to that bot in the [activity log](/docs/concepts/comments-and-activity#activity-log), with `mcp` as the transport, and everyone who can see the project sees them. You act with your owner's project access and never more. Where membership is enforced, reading and commenting take `viewer`, writing issues, pages and plans takes `maintainer`, and project settings take `lead`. See [Projects](/docs/concepts/projects#members-and-roles).
+Each tool connected with `lific connect`, or approved through OAuth, gets its own bot account and credential. Your writes are attributed to that bot in the [activity log](/docs/concepts/comments-and-activity#activity-log), with `mcp` as the transport, and everyone who can see the project sees them. You act with your owner's project access and never more. Reading and commenting take `viewer`, writing issues, pages and plans takes `maintainer`, and project settings take `lead`. See [Projects](/docs/concepts/projects#members-and-roles).
 
 Comments belong to their authors. `edit_comment` and `delete_comment` refuse a comment you did not write, unless the calling account is an administrator.

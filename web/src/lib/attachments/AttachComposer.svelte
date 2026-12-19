@@ -23,6 +23,9 @@
     radius = "0.75rem",
     dropLabel = "Drop files to attach",
     accept = "image/*,application/pdf,text/plain,text/csv,.csv,.log,application/zip,.docx,.xlsx,.hwp,.hwpx",
+    // The body editor takes drops itself, at the point under the pointer, so
+    // it turns the whole-box overlay off.
+    overlay = true,
     children,
     footer,
   }: {
@@ -30,6 +33,7 @@
     radius?: string;
     dropLabel?: string;
     accept?: string;
+    overlay?: boolean;
     children: Snippet;
     footer?: Snippet;
   } = $props();
@@ -42,14 +46,26 @@
   });
 </script>
 
-<DropOverlay {radius} label={dropLabel} onFiles={(files) => composer.enqueue(files, "drop")}>
+{#snippet body()}
   {@render children()}
 
   <PendingUploads controller={composer.uploads} />
 
   {@render footer?.()}
 
-  {#if composer.pendingPaste}
+  {#if composer.imagePaste}
+    <div class="bp" role="status">
+      <span class="bp__text">
+        {composer.imagePaste.error ?? (composer.imagePaste.busy ? "Importing image…" : "Save this image in Lific?")}
+      </span>
+      <button type="button" class="bp__btn bp__btn--primary"
+        disabled={composer.imagePaste.busy} onclick={() => composer.importImage()}>
+        {composer.imagePaste.error ? "Retry import" : "Import as attachment"}
+      </button>
+      <button type="button" class="bp__btn" disabled={composer.imagePaste.busy}
+        onclick={() => composer.keepImageUrl()}>Keep URL</button>
+    </div>
+  {:else if composer.pendingPaste}
     <!-- Inline, not modal: the textarea keeps focus and typing carries on
          while this sits there. Enter attaches, Escape pastes inline, and the
          buttons do the same for anyone reaching for the mouse. -->
@@ -67,7 +83,15 @@
       </button>
     </div>
   {/if}
-</DropOverlay>
+{/snippet}
+
+{#if overlay}
+  <DropOverlay {radius} label={dropLabel} onFiles={(files) => composer.enqueue(files, "drop")}>
+    {@render body()}
+  </DropOverlay>
+{:else}
+  <div class="ac__plain">{@render body()}</div>
+{/if}
 
 <input
   bind:this={inputEl}
@@ -81,6 +105,9 @@
 <style>
   .ac__file-input {
     display: none;
+  }
+  .ac__plain {
+    position: relative;
   }
 
   /* Anchored to the composer, not the viewport: the offer belongs to the box
@@ -126,18 +153,22 @@
       border-color 0.15s var(--ease-out-expo),
       color 0.15s var(--ease-out-expo);
   }
-  .bp__btn:hover {
-    border-color: var(--accent);
-    color: var(--accent);
+  @media (hover: hover) {
+    .bp__btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
   }
   .bp__btn--primary {
     border-color: transparent;
     background: var(--accent);
     color: var(--accent-text);
   }
-  .bp__btn--primary:hover {
-    background: var(--accent-hover);
-    color: var(--accent-text);
+  @media (hover: hover) {
+    .bp__btn--primary:hover {
+      background: var(--accent-hover);
+      color: var(--accent-text);
+    }
   }
   .bp__kbd {
     display: inline-flex;

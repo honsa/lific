@@ -87,7 +87,7 @@ The owner is the only human account, or the only administrator when there are se
 
 Changing your password, signing out everywhere, or having an operator run `lific user set-password` revokes every credential the account owns, including the keys and OAuth tokens of every tool it has connected. The bot identities survive, so the tools are still listed; they are simply disconnected.
 
-Re-run `lific connect` for each affected client to mint a fresh credential and rewrite its configuration, or reconnect from the Connected tools section of Settings in the web UI. A tool that OAuth'd in has to run its own login flow again. A running stdio MCP session picks up nothing automatically: restart the client after reconnecting.
+Re-run `lific connect` for each affected client to mint a fresh credential and rewrite its configuration, or give the agent a new key from the Agents section of Settings in the web UI. A tool that OAuth'd in has to run its own login flow again. A running stdio MCP session picks up nothing automatically: restart the client after reconnecting.
 
 ### `LIFIC_API_KEY` and `LIFIC_TOKEN`
 
@@ -108,6 +108,17 @@ codex
 Do not commit the key or paste it into a shared project configuration. With `--oauth`, Codex performs its own login flow and does not use `LIFIC_API_KEY`. With `--stdio`, Codex does not use `LIFIC_API_KEY` either: the session credential is written into the entry's `env` table as `LIFIC_TOKEN`, and no export step is required.
 
 ## Server URL
+
+URLs carrying a credential after `/mcp/` are rejected, including in dry runs. Use the `/mcp` endpoint with an API key in the Authorization header, or select `--oauth`. `lific doctor` checks supported clients' global and current-project configuration files for the removed URL form without printing the credential. Unreadable or unparseable files are reported for manual inspection.
+
+A `client_config` warning about a file that could not be read or inspected
+means the old URL check did not run for that file. For a symlink, open the
+target file in your editor; for a JSON file with comments or trailing commas
+(such as Zed's settings), use the client editor to inspect the entry. If the
+entry still uses the old path, update it to `/mcp` and configure authentication
+as described above, then restart the client. Leave unrelated MCP entries alone.
+
+Doctor checks root `/mcp/<token>` URLs. It reports a failure when the entry's key or name contains `lific` (case-insensitive), or its URL origin matches the configured public URL or local server address. An unidentified entry on another origin gets a conditional warning; deeper paths used by other MCP services are skipped.
 
 The default URL is `server.public_url` from `lific.toml` plus `/mcp`. Without a configured public URL, it falls back to `http://127.0.0.1:<port>/mcp`.
 

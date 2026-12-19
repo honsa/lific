@@ -370,23 +370,29 @@ html[data-motion="reduced"] *::after {
   --sidebar-guide: color-mix(in oklab, var(--border) 65%, var(--chrome));
   --sidebar-section-gap: 0.5rem;
   --sidebar-project-gap: 0.125rem;
-  --sidebar-project-pad: 0.3125rem;
+  --sidebar-project-pad: 0.375rem;
 }
 .density-compact .desktop-sidebar {
   --sidebar-section-gap: 0.375rem;
   --sidebar-project-pad: 0.25rem;
 }
+.density-compact .desktop-sidebar .sidebar-workspace-item { height: 2.25rem; }
+.density-compact .desktop-sidebar .project-subnav > .sidebar-destination { height: 1.75rem; }
 .sidebar-theme :is(a, button, input, [role="separator"]):focus-visible {
   outline: 2px solid var(--sidebar-accent);
   outline-offset: -2px;
 }
-.sidebar-theme a:hover { text-decoration: none; }
+@media (hover: hover) {
+  .sidebar-theme a:hover { text-decoration: none; }
+}
 .sidebar-theme .sidebar-destination {
   color: var(--text-muted);
 }
-.sidebar-theme .sidebar-destination:hover {
-  color: var(--text);
-  background: var(--sidebar-hover);
+@media (hover: hover) {
+  .sidebar-theme .sidebar-destination:hover {
+    color: var(--text);
+    background: var(--sidebar-hover);
+  }
 }
 .sidebar-theme .sidebar-destination[aria-current="page"] {
   /* The accent-tinted fill sits slightly nearer the accent than -chrome does,
@@ -401,16 +407,62 @@ html[data-motion="reduced"] *::after {
   color: var(--sidebar-accent);
 }
 .sidebar-section-label { letter-spacing: 0.08em; }
+/* LIF-538: the launcher is a raised control (a lit top edge over a soft drop)
+   rather than a recessed field, so it reads as the sidebar's primary action. */
 .sidebar-launcher {
-  border: 1px solid var(--border);
-  background: var(--sidebar-command);
+  border: 1px solid color-mix(in oklab, var(--border) 85%, var(--chrome));
+  background: linear-gradient(
+    to bottom,
+    color-mix(in oklab, var(--text) 4.5%, var(--chrome)),
+    color-mix(in oklab, var(--text) 2%, var(--chrome))
+  );
+  box-shadow:
+    inset 0 1px 0 color-mix(in oklab, white 7%, transparent),
+    0 1px 2px rgb(0 0 0 / 0.08);
   color: var(--text-muted);
 }
-.sidebar-launcher:is(:hover, :focus-visible) {
-  border-color: var(--sidebar-accent);
+.sidebar-launcher:focus-visible {
+  border-color: color-mix(in oklab, var(--sidebar-accent) 55%, var(--border));
   color: var(--text);
 }
-.sidebar-launcher:is(:hover, :focus-visible) > svg { color: var(--sidebar-accent); }
+@media (hover: hover) {
+  .sidebar-launcher:hover {
+    border-color: color-mix(in oklab, var(--sidebar-accent) 55%, var(--border));
+    color: var(--text);
+  }
+}
+.sidebar-launcher:focus-visible > svg { color: var(--sidebar-accent); }
+@media (hover: hover) {
+  .sidebar-launcher:hover > svg { color: var(--sidebar-accent); }
+}
+.sidebar-key {
+  min-width: 1.25rem;
+  height: 1.25rem;
+  padding-inline: 0.25rem;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--sidebar-guide);
+  border-bottom-width: 2px;
+  border-radius: 0.3125rem;
+  background: var(--chrome);
+  color: var(--text-muted);
+  font-size: var(--text-micro);
+  line-height: 1;
+}
+.sidebar-count {
+  min-width: 1.25rem;
+  padding: 0.0625rem 0.375rem;
+  border-radius: 999px;
+  text-align: center;
+  font-size: var(--text-micro);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+.sidebar-count[data-tone="accent"] {
+  background: var(--accent);
+  color: var(--accent-text);
+}
 .sidebar-avatar {
   background: var(--sidebar-selected);
   color: var(--sidebar-accent);
@@ -419,35 +471,124 @@ html[data-motion="reduced"] *::after {
   background: var(--sidebar-hover);
   color: var(--text-muted);
 }
-.sidebar-footer { border-top: 1px solid var(--sidebar-guide); }
+.sidebar-account-card {
+  border: 1px solid var(--sidebar-guide);
+  background: color-mix(in oklab, var(--text) 2.5%, var(--chrome));
+}
+@media (hover: hover) {
+  .sidebar-account-card .sidebar-account:not([aria-current="page"]):hover {
+    background: color-mix(in oklab, var(--text) 5%, var(--chrome));
+  }
+}
 .desktop-sidebar { container: sidebar / inline-size; }
 @container sidebar (max-width: 13rem) {
-  .sidebar-footer {
+  .sidebar-account-card {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 1.75rem;
     gap: 0;
   }
   .sidebar-account { grid-row: span 2; align-self: stretch; padding-inline: 0.25rem; }
 }
-.desktop-sidebar .sidebar-brand:hover > .font-display { color: var(--sidebar-accent); }
+@media (hover: hover) {
+  .desktop-sidebar .sidebar-brand:hover > .font-display { color: var(--sidebar-accent); }
+}
 .desktop-sidebar .sidebar-launcher-wrap { padding-bottom: 0.75rem; }
-.desktop-sidebar .sidebar-home { margin-bottom: var(--sidebar-section-gap); }
-.desktop-sidebar .sidebar-projects-heading { padding-top: var(--sidebar-section-gap); }
-.desktop-sidebar .sidebar-group-heading,
-.desktop-sidebar .sidebar-ungrouped { margin-top: var(--sidebar-section-gap); }
-.desktop-sidebar .sidebar-group-projects { padding-left: 0.25rem; }
+.desktop-sidebar .sidebar-workspace-item + .sidebar-workspace-item { margin-top: 1px; }
+.desktop-sidebar .sidebar-subnav-rule {
+  margin: 0.25rem 0.5rem 0.25rem 0.5rem;
+  border: 0;
+  border-top: 1px solid var(--sidebar-guide);
+}
+/* LIF-537: the collapsed icon rail. Items never shrink: a long project list
+   must scroll, not squash every control down to its icon. */
+.sidebar-rail .rail-item { flex-shrink: 0; }
+.sidebar-rail .rail-item[aria-current] {
+  color: var(--text);
+  background: var(--sidebar-selected);
+}
+.sidebar-rail .rail-item[aria-current] > svg { color: var(--sidebar-accent); }
+.sidebar-rail .rail-nav { scrollbar-width: none; }
+.sidebar-rail .rail-rule {
+  width: 1.5rem;
+  margin: 0.25rem 0;
+  border: 0;
+  border-top: 1px solid var(--sidebar-guide);
+}
+.sidebar-rail .rail-dot {
+  position: absolute;
+  top: 0.375rem;
+  right: 0.375rem;
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--chrome);
+}
+.rail-tip {
+  background: var(--text);
+  color: var(--chrome);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.18);
+}
+.desktop-sidebar .sidebar-section-rule {
+  margin: var(--sidebar-section-gap) 0.75rem;
+  border: 0;
+  border-top: 1px solid var(--sidebar-guide);
+}
+.desktop-sidebar .sidebar-new-project { padding-bottom: 0.125rem; }
+.desktop-sidebar .sidebar-new-project-icon {
+  border: 1px dashed var(--sidebar-guide);
+  color: var(--text-faint);
+}
+@media (hover: hover) {
+  .desktop-sidebar .sidebar-new-project .sidebar-destination:hover .sidebar-new-project-icon {
+    border-color: var(--sidebar-accent);
+    color: var(--sidebar-accent);
+  }
+}
+.desktop-sidebar .sidebar-group-heading { margin-top: var(--sidebar-section-gap); }
+.desktop-sidebar .sidebar-group-projects .sidebar-group-heading { margin-top: var(--sidebar-project-gap); }
+.desktop-sidebar .sidebar-group-heading:first-child { margin-top: 0; }
+@media (hover: hover) {
+  .desktop-sidebar .sidebar-group-heading:hover { background: var(--sidebar-hover); }
+}
+.desktop-sidebar .sidebar-folder { padding-block: var(--sidebar-project-pad); color: var(--text); }
+.desktop-sidebar .sidebar-folder-icon { color: var(--sidebar-accent); }
+.desktop-sidebar .sidebar-group-heading[data-collapsed] .sidebar-folder-icon { color: var(--text-muted); }
+.desktop-sidebar .sidebar-folder-count {
+  min-width: 1.25rem;
+  padding: 0 0.375rem;
+  border-radius: 999px;
+  text-align: center;
+  color: var(--text-faint);
+  background: var(--sidebar-hover);
+}
+.desktop-sidebar .sidebar-group-projects {
+  /* Same spine as a project's sub-nav: under the folder icon's center. */
+  margin: 0.125rem 0 0.25rem 1.1875rem;
+  padding-left: 0.25rem;
+  border-left: 1px solid var(--sidebar-guide);
+}
+/* Subfolders step in by less, so four levels still leave a name readable at
+   the default width. */
+.desktop-sidebar .sidebar-group-projects .sidebar-group-projects {
+  margin-left: 0.75rem;
+  padding-left: 0.1875rem;
+}
 .desktop-sidebar .sidebar-project { margin-top: var(--sidebar-project-gap); }
-.desktop-sidebar .sidebar-project:hover { background: var(--sidebar-hover); }
+@media (hover: hover) {
+  .desktop-sidebar .sidebar-project:hover { background: var(--sidebar-hover); }
+}
 .desktop-sidebar .sidebar-project-link { padding-block: var(--sidebar-project-pad); }
 .desktop-sidebar .sidebar-project-icon {
-  width: 1.25rem;
-  height: 1.25rem;
+  width: 1.5rem;
+  height: 1.5rem;
   display: grid;
   place-items: center;
   flex-shrink: 0;
 }
 .desktop-sidebar .project-subnav {
-  margin: 0.125rem 0 0.375rem 0.875rem;
+  /* The guide runs under the project icon's center, where the rail draws it. */
+  margin: 0.125rem 0 0.375rem 1.1875rem;
   padding-left: 0.375rem;
   border-left: 1px solid var(--sidebar-guide);
   gap: 0;
@@ -470,10 +611,14 @@ html[data-motion="reduced"] *::after {
 .mobile-sidebar .mobile-project-row,
 .mobile-sidebar .mobile-destinations .sidebar-destination { min-height: 52px; }
 .mobile-sidebar .mobile-project-icon { width: 1.375rem; height: 1.375rem; }
-.mobile-sidebar .mobile-project-row:is(:hover, :active) { background: var(--sidebar-hover); }
+.mobile-sidebar .mobile-project-row:active { background: var(--sidebar-hover); }
+@media (hover: hover) {
+  .mobile-sidebar .mobile-project-row:hover { background: var(--sidebar-hover); }
+}
 .mobile-sidebar [data-current-project] .mobile-project-chevron { color: var(--sidebar-accent); }
 .mobile-sidebar .mobile-group-heading { margin-top: var(--sidebar-section-gap); }
-.mobile-sidebar .mobile-ungrouped { margin-top: 0.75rem; }
+.mobile-sidebar .mobile-group-projects .mobile-group-heading { margin-top: 0; }
+.mobile-sidebar .mobile-group-projects { margin-left: 0.75rem; padding-left: 0.25rem; border-left: 1px solid var(--sidebar-guide); }
 .mobile-sidebar .mobile-destinations .sidebar-destination + .sidebar-destination { margin-top: 0.125rem; }
 
 /* ── Mobile nav swipe surface (LIF-349) ────────────────
@@ -597,8 +742,10 @@ html[data-motion="reduced"] *::after {
     text-decoration: none;
     transition: color 0.15s;
   }
-  a:hover {
-    text-decoration: underline;
+  @media (hover: hover) {
+    a:hover {
+      text-decoration: underline;
+    }
   }
 
   /* Form reset for Tailwind */
@@ -627,10 +774,11 @@ html[data-motion="reduced"] *::after {
      reliably zoom back out, leaving the whole page rescaled). On coarse
      pointers, floor form-field font-size at 16px regardless of the utility
      class or data-font-scale. Fixed px (not rem) so html font-scale settings
-     can't drag it back under the threshold. */
+     can't drag it back under the threshold. Fields marked data-display-field
+     are already set larger (a title typed in place) and keep their size. */
   @media (pointer: coarse) {
-    input,
-    textarea,
+    input:not([data-display-field]),
+    textarea:not([data-display-field]),
     select {
       font-size: 16px !important;
     }
@@ -653,14 +801,12 @@ html[data-motion="reduced"] *::after {
 }
 
 /*
- * Toolbar pill — single-action sibling of the ModeToggle segmented
- * control. Matches its outer dimensions (padding / type / icon /
- * radius / border / track color / inset shadow) so two of these
- * sitting side-by-side in a topbar read as one button family.
+ * Toolbar pill: a single-action topbar control on a recessed track
+ * (padding / type / icon / radius / border / inset shadow), so several
+ * side by side read as one button family.
  *
  * Used by the Export action in PageDetail / IssueDetail / ModuleDetail
- * topbars; available to any other single-action toolbar control that
- * needs to live next to the ModeToggle without looking like a stray.
+ * topbars; available to any other single-action toolbar control.
  */
 .toolbar-pill {
   display: inline-flex;
@@ -676,9 +822,8 @@ html[data-motion="reduced"] *::after {
   background: var(--bg-subtle);
   border: 1px solid var(--border);
   border-radius: 999px;
-  /* Grounds the pill so it reads as the same "recessed track" tier
-     the ModeToggle uses. Anything that should lift above this (like
-     a sliding indicator) ships with its own shadow on top. */
+  /* Grounds the pill as a recessed track. Anything that should lift
+     above this ships with its own shadow on top. */
   box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.04);
   cursor: pointer;
   user-select: none;
@@ -688,16 +833,16 @@ html[data-motion="reduced"] *::after {
     border-color 0.18s var(--ease-out-expo),
     box-shadow 0.18s var(--ease-out-expo);
 }
-.toolbar-pill:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--surface);
-  border-color: var(--text-faint);
-  /* Drop the inset, hint a tiny outset on hover — same motion the
-     ModeToggle's sliding pill plays into when it lands on the active
-     slot. Keeps the family coherent. */
-  box-shadow:
-    0 1px 2px rgb(0 0 0 / 0.04),
-    0 1px 3px rgb(0 0 0 / 0.05);
+@media (hover: hover) {
+  .toolbar-pill:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--surface);
+    border-color: var(--text-faint);
+    /* Drop the inset and hint a tiny outset on hover. */
+    box-shadow:
+      0 1px 2px rgb(0 0 0 / 0.04),
+      0 1px 3px rgb(0 0 0 / 0.05);
+  }
 }
 .toolbar-pill:focus-visible {
   outline: none;
@@ -764,6 +909,55 @@ html[data-motion="reduced"] *::after {
   animation: reveal 0.5s var(--ease-out-expo) forwards;
 }
 
+/* Small popovers grow out of their trigger instead of blinking in. */
+@keyframes popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+}
+.popover-in {
+  animation: popover-in 140ms var(--ease-out-expo);
+}
+
+/* A toolbar tier that appears (the active-filter chips) eases in. */
+@keyframes tier-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+}
+.tier-in {
+  animation: tier-in 180ms var(--ease-out-expo);
+}
+
+/* An issue row that just changed (here or elsewhere) glows once, so the eye
+   finds what moved after a status change, a create, or a realtime update. */
+@keyframes row-flash {
+  0%,
+  25% {
+    background-color: color-mix(in srgb, var(--accent) 16%, transparent);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: inset 2px 0 0 transparent;
+  }
+}
+.row-flash {
+  animation: row-flash 1.4s ease-out;
+}
+
+/* Status icon gives a small pop when the status it shows changes. */
+@keyframes status-pop {
+  0% { transform: scale(0.6); }
+  60% { transform: scale(1.18); }
+  100% { transform: scale(1); }
+}
+.status-pop {
+  animation: status-pop 320ms var(--ease-out-expo);
+}
+
 .delay-100 { animation-delay: 0.1s; }
 .delay-150 { animation-delay: 0.15s; }
 .delay-250 { animation-delay: 0.25s; }
@@ -827,8 +1021,10 @@ html[data-motion="reduced"] *::after {
   text-underline-offset: 2px;
 }
 
-.prose a:hover {
-  text-decoration-thickness: 2px;
+@media (hover: hover) {
+  .prose a:hover {
+    text-decoration-thickness: 2px;
+  }
 }
 
 .prose code {
@@ -996,15 +1192,16 @@ html[data-motion="reduced"] *::after {
   text-decoration-thickness: 1.5px;
 }
 
-.prose .identifier-link:not([data-issue-status]):hover {
-  background: var(--accent);
-  color: var(--accent-text);
-}
-
-.prose .identifier-link[data-issue-status]:hover {
-  color: var(--text);
-  background: color-mix(in srgb, var(--issue-status-color) 26%, var(--surface));
-  box-shadow: 0 0 0 1px var(--issue-status-color);
+@media (hover: hover) {
+  .prose .identifier-link:not([data-issue-status]):hover {
+    background: var(--accent);
+    color: var(--accent-text);
+  }
+  .prose .identifier-link[data-issue-status]:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--issue-status-color) 26%, var(--surface));
+    box-shadow: 0 0 0 1px var(--issue-status-color);
+  }
 }
 
 /* ── @mention chips (LIF-263) ──────────────────────────── */
@@ -1050,9 +1247,13 @@ html[data-motion="reduced"] *::after {
     color 0.15s var(--ease-out-expo),
     border-color 0.15s var(--ease-out-expo);
 }
-.code-block-wrapper:hover .code-copy-btn,
 .code-copy-btn:focus-visible {
   opacity: 1;
+}
+@media (hover: hover) {
+  .code-block-wrapper:hover .code-copy-btn {
+    opacity: 1;
+  }
 }
 /* LIF-275: tap-simulated hover is unreliable on touch — keep the button
    always visible on coarse pointers instead of hover-revealed. */
@@ -1061,12 +1262,122 @@ html[data-motion="reduced"] *::after {
     opacity: 1;
   }
 }
-.code-copy-btn:hover {
-  color: var(--text);
-  border-color: var(--text-faint);
+@media (hover: hover) {
+  .code-copy-btn:hover {
+    color: var(--text);
+    border-color: var(--text-faint);
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .code-copy-btn {
     transition: none;
   }
+}
+
+/* Command palette. Selection follows the sidebar: a neutral lift plus a thin
+   accent marker on the leading edge, so the row's ink never sits on an accent
+   tint and every accent reads the same in light and dark. */
+.command-palette {
+  --palette-selected: color-mix(in oklab, var(--text) 7%, var(--surface));
+  --palette-accent: color-mix(in oklab, var(--accent) 85%, var(--text));
+  --palette-match: color-mix(in oklab, var(--accent) 16%, transparent);
+}
+.palette-row {
+  position: relative;
+}
+.palette-row[aria-selected="true"] {
+  /* Faint metadata would fall under AA on the lifted fill; bump it within
+     the selected row only, as the sidebar does. */
+  --text-faint: var(--text-muted);
+  background: var(--palette-selected);
+}
+.palette-row[aria-selected="true"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.375rem;
+  bottom: 0.375rem;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--palette-accent);
+}
+.palette-code {
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  padding: 0.0625rem 0.3125rem;
+  border-radius: 0.25rem;
+  background: color-mix(in oklab, var(--text) 6%, var(--surface));
+  color: var(--text-muted);
+}
+.palette-section {
+  padding: 0.625rem 1rem 0.25rem;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  color: var(--text-faint);
+}
+.palette-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  white-space: nowrap;
+}
+.palette-key {
+  min-width: 1.375rem;
+  height: 1.375rem;
+  padding-inline: 0.3125rem;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 0.3125rem;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-family: var(--font-body);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1;
+}
+.palette-legend > .palette-key + .palette-key { margin-left: -0.125rem; }
+.palette-mark {
+  background: var(--palette-match);
+  color: inherit;
+  border-radius: 0.1875rem;
+  box-shadow: 0 0 0 1px var(--palette-match);
+}
+.palette-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  height: 1.75rem;
+  padding-inline: 0.625rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+@media (hover: hover) {
+  .palette-scope:hover { color: var(--text); }
+}
+.palette-scope:focus-visible { outline: 2px solid var(--palette-accent); outline-offset: 1px; }
+.palette-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  height: 1.625rem;
+  padding-inline: 0.5rem 0.625rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text);
+}
+.palette-crumb {
+  padding: 0.125rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text);
 }

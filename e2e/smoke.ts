@@ -23,7 +23,8 @@
  * Everything is owned by this process and torn down in `finally`; nothing
  * outlives the script.
  */
-import { chromium, type Browser } from "playwright";
+import { chromium, type Browser, type BrowserContext } from "playwright";
+import { strict as assert } from "node:assert";
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { createServer } from "node:net";
@@ -34,6 +35,9 @@ import { checkPaletteSearch } from "./palette-search";
 import { checkDuplicateRelations } from "./duplicate-relations";
 import { checkRelationEditing } from "./relation-editing";
 import { checkIssueWaits } from "./issue-waits";
+import { checkDecisionComments } from "./decision-comments";
+import { checkLoginRedirect } from "./login-redirect";
+import { checkIdentifierWidth } from "./identifier-width";
 import { Database } from "bun:sqlite";
 
 const ROOT = resolve(import.meta.dir, "..");
@@ -46,11 +50,14 @@ const PASSWORD = "smoke-password-123";
 const ROUTES: { path: string; expect?: string[] }[] = [
   { path: "/", expect: ["Demo"] },
   { path: "/DEMO/overview", expect: ["Demo"] },
+  { path: "/DEMO/settings", expect: ["Danger zone"] },
   { path: "/DEMO/issues", expect: ["Smoke issue"] },
   // Issue detail and page detail carry the comment-window logic that broke
   // in LIF-428; the comment body must actually render.
   { path: "/DEMO/issues/DEMO-1", expect: ["Smoke issue", "First smoke comment"] },
-  { path: "/DEMO/pages/1", expect: ["Smoke page"] },
+  // The page detail route; its id comes from the seed below, since the
+  // project's conventions page is created first.
+  { path: "/DEMO/pages/:smoke-page", expect: ["Smoke page"] },
   { path: "/DEMO/board", expect: ["Smoke issue"] },
   { path: "/DEMO/graph" },
   { path: "/DEMO/files" },
@@ -91,6 +98,43 @@ async function waitForServer(url: string, timeoutMs: number): Promise<void> {
     await new Promise((r) => setTimeout(r, 150));
   }
   throw new Error(`server did not answer at ${url} within ${timeoutMs}ms`);
+}
+
+/** A comment response must not trigger another request in the reading pane. */
+async function checkInbox(context: BrowserContext, base: string) {
+  const page = await context.newPage();
+  try {
+    const projects = await (await context.request.get(`${base}/api/projects`)).json();
+    const demo = projects.find((p: { identifier: string }) => p.identifier === "DEMO");
+    const headers = { Origin: base };
+    const created = await context.request.post(`${base}/api/issues`, {
+      headers,
+      data: { project_id: demo.id, title: "Read in the Inbox", status: "active", assignees: ["human"] },
+    });
+    assert.ok(created.ok(), `Inbox issue: ${created.status()}`);
+    const issue = await created.json();
+    const comments = `${base}/api/issues/${issue.id}/comments`;
+    let reads = 0;
+    page.on("request", (req) => {
+      if (req.method() === "GET" && req.url().split("?")[0] === comments) reads++;
+    });
+    await page.goto(`${base}/inbox`);
+    const row = page.getByRole("option").filter({ hasText: issue.title });
+    await row.getByRole("link").first().click();
+    const pane = page.getByTestId("inbox-pane");
+    await pane.getByText("No comments yet.").waitFor();
+    await page.waitForTimeout(400);
+    assert.equal(reads, 1, "an empty thread must settle after one read");
+
+    const posted = await context.request.post(comments, { headers, data: { content: "Inbox realtime reply" } });
+    assert.ok(posted.ok(), `Inbox reply: ${posted.status()}`);
+    await pane.getByText("Inbox realtime reply").waitFor({ timeout: 10_000 });
+    await page.waitForTimeout(400);
+    assert.equal(reads, 2, "the reply should cause just one refresh");
+    console.log("ok   Inbox stops requesting comments while idle and refreshes for a reply");
+  } finally {
+    await page.close();
+  }
 }
 
 async function main(): Promise<number> {
@@ -141,7 +185,28 @@ async function main(): Promise<number> {
         "--json",
       ]),
     );
-    if (pageOut.id !== 1) throw new Error(`expected seeded page id 1, got ${pageOut.id}`);
+    if (!Number.isInteger(pageOut.id)) throw new Error(`seeded page has no id: ${JSON.stringify(pageOut)}`);
+    // ACME's identifiers run from one digit to four (ACME-1, ACME-312,
+    // ACME-1234) for the identifier-width check; moving the project's issue
+    // number sequence on is cheaper than creating 1,234 issues.
+    cli(config, db, ["project", "create", "--name", "Acme", "--identifier", "ACME", "--json"]);
+    const acmeSequence = new Database(db);
+    const skipTo = (n: number) =>
+      acmeSequence.run(
+        "UPDATE project_number_sequences SET issues = ? WHERE project_id = (SELECT id FROM projects WHERE identifier = 'ACME')",
+        [n],
+      );
+    // ACME-312 is for a person, so only its row carries an assignee marker.
+    for (const [title, next, extra] of [
+      ["One-digit id", 1, []],
+      ["Three-digit id", 312, ["--assign", "human"]],
+      ["Four-digit id", 1234, []],
+    ] as const) {
+      if (next > 1) skipTo(next - 1);
+      cli(config, db, ["issue", "create", "--project", "ACME", "--title", title, "--status", "active", ...extra, "--json"]);
+    }
+    acmeSequence.close();
+    for (const route of ROUTES) route.path = route.path.replace(":smoke-page", String(pageOut.id));
 
     // ---- server --------------------------------------------------------
     const port = await freePort();
@@ -157,9 +222,9 @@ async function main(): Promise<number> {
     browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_EXECUTABLE_PATH });
     const context = await browser.newContext();
 
-    // Sign in the way a person does. The login flow stores the bearer token
-    // in localStorage AND receives the `lific_token` session cookie, which is
-    // the only credential the realtime WebSocket accepts.
+    // Sign in the way a person does. The login flow sets the HttpOnly
+    // `lific_token` session cookie, the web app's only credential, which the
+    // realtime WebSocket accepts too.
     {
       const page = await context.newPage();
       const loginErrors: string[] = [];
@@ -194,6 +259,13 @@ async function main(): Promise<number> {
         // than failing the route for a slow network-idle.
         await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => {});
 
+        // IndexedDB hydration can still be pending after the network goes idle.
+        // Assert the rendered result, not the absence of in-flight HTTP calls.
+        for (const expected of route.expect ?? []) {
+          await page.waitForFunction(text => document.body.innerText.includes(text), expected, {
+            timeout: 10_000,
+          }).catch(() => {});
+        }
         const bodyText = (await page.locator("body").innerText()) ?? "";
 
         // The <svelte:boundary> fallback in App.svelte (LIF-193). Its
@@ -225,6 +297,7 @@ async function main(): Promise<number> {
       console.log(`${failures.some((f) => f.startsWith(`${route.path}:`)) ? "FAIL" : "ok  "} ${route.path}`);
     }
 
+    await checkIdentifierWidth(context, base);
     await checkDiscordFeedback(context, base);
 
     // LIF-445: seeds its own PAL project, so it must run after the DEMO
@@ -233,6 +306,9 @@ async function main(): Promise<number> {
     await checkDuplicateRelations(context, base);
     await checkRelationEditing(context, base);
     await checkIssueWaits(context, base, "smoke-operator");
+    await checkDecisionComments(context, base);
+    await checkInbox(context, base);
+    await checkLoginRedirect(browser, base, "smoke-operator", PASSWORD);
 
     // ---- deep-link back synthesis (LIF-434) ----------------------------
     // A detail view opened as the app's entry point gets a synthesized

@@ -28,11 +28,17 @@
     listModules,
     listFolders,
     listPages,
+    listPlans,
+    createPage,
+    getPage,
     resolveIssue,
+    updateIssue,
     search as searchApi,
     type Project,
     type Module,
     type Folder,
+    type Plan,
+    type IssueAssignee,
   } from "./api";
   import { fuzzyMatch } from "./fuzzy";
   import { mobileNavState } from "./mobileNavState.svelte";
@@ -42,8 +48,10 @@
     LOCAL_HIT_SERVER_THRESHOLD,
     dedupeByIdentifier,
     dedupeByKey,
+    highlightSegments,
     isStaleSearch,
     localScoreToPaletteScore,
+    matchRanges,
     parseRefQuery,
     preserveSelection,
     refIdentifier,
@@ -51,15 +59,23 @@
     searchLocalDocsPerKind,
     type RefQuery,
   } from "./paletteSearch";
-  import { cachedProject, getProjectModel, peekProjectModel } from "./sync/readModel.svelte";
+  import {
+    cachedProject, getProjectModel, peekProjectModel, refreshProjectModel,
+  } from "./sync/readModel.svelte";
+  import { toast } from "./toast/toast.svelte";
+  import { copyToClipboard } from "./clipboard";
+  import { STATUSES, PRIORITIES } from "./issues/grouping";
   import { getRecents, recentRoute } from "./home/recents";
   import { safeLabelColor } from "./labelColors";
   import { commandPaletteState } from "./commandPaletteState.svelte";
   import { shortcutHelpState } from "./shortcutHelpState.svelte";
   import ProjectIcon from "./ProjectIcon.svelte";
+  import { ScrollText } from "lucide-svelte";
+  import { conventionsRoute, pageRoute } from "./pages/conventions"; // LIF-524
   import {
-    Search, CircleDot, FileText, Layers, FolderClosed, Box, CornerDownLeft,
-    Zap, ChevronRight, X, ListChecks,
+    Search, CircleDot, FileText, Layers, FolderClosed, Box,
+    Zap, ChevronRight, X, ListChecks, SquarePen, FilePlus, ArrowLeftRight, FolderPlus, ChevronsUpDown,
+    CornerDownLeft, ExternalLink, Link, Hash, SignalHigh,
   } from "lucide-svelte";
   import { tick, untrack } from "svelte";
   import StatusIcon from "./StatusIcon.svelte";
@@ -87,16 +103,26 @@
   // submenu — an action's children (statuses, labels, modules…)
   // prompt  — text input feeding an action (rename)
 
+  // item    — actions on one selected result (Ctrl/⌘ .)
+  //
+  // A submenu or prompt opened from an item's actions remembers that item
+  // as its parent, so Esc steps back one level rather than to the root.
+
+  type RootSnapshot = { query: string; key: string | null; idx: number };
+  type ItemMode = { type: "item"; result: PaletteResult; back: RootSnapshot };
   type Mode =
     | { type: "root" }
-    | { type: "submenu"; action: PaletteAction }
-    | { type: "prompt"; action: PaletteAction };
+    | ItemMode
+    | { type: "submenu"; action: PaletteAction; parent?: ItemMode }
+    | { type: "prompt"; action: PaletteAction; parent?: ItemMode };
 
   let open = $state(false);
-  // The full placeholder is a 45-character sentence that clips on a phone,
-  // where the overlay is full-screen and the field has no card to sit in.
+  // Phones get a shorter syntax hint: the overlay is full-screen there and
+  // the line has no card to sit in.
   let innerWidth = $state(1024);
   let narrow = $derived(innerWidth < 640);
+  // Room for a preview column beside the results.
+  let wide = $derived(innerWidth >= 1024);
   let mode = $state<Mode>({ type: "root" });
   let query = $state("");
   let inputEl = $state<HTMLInputElement | null>(null);
@@ -104,27 +130,77 @@
   let selectedIdx = $state(0);
   let openingGeneration = 0;
 
+  // ── Scope ────────────────────────────────────────────
+  // One chip in the input row narrows the list to a kind. Tab and Shift+Tab
+  // cycle it (focus never leaves the modal anyway), and the empty-input
+  // hint names the key so the model is discoverable.
+  type Scope = "all" | "issue" | "page" | "plan" | "project" | "action";
+  const SCOPES: Array<{ id: Scope; label: string }> = [
+    { id: "all", label: "All" },
+    { id: "issue", label: "Issues" },
+    { id: "page", label: "Pages" },
+    { id: "plan", label: "Plans" },
+    { id: "project", label: "Projects" },
+    { id: "action", label: "Actions" },
+  ];
+  let scope = $state<Scope>("all");
+  let scopeLabel = $derived(SCOPES.find((s) => s.id === scope)?.label ?? "All");
+
+  function cycleScope(step: 1 | -1) {
+    const at = SCOPES.findIndex((s) => s.id === scope);
+    scope = SCOPES[(at + step + SCOPES.length) % SCOPES.length].id;
+    selectedIdx = 0;
+    runSearch(query);
+    inputEl?.focus();
+  }
+
+  /** Only issue and page hits come from the server. */
+  function scopeWantsServer(): boolean {
+    return scope === "all" || scope === "issue" || scope === "page";
+  }
+
+  // Reopening soon after closing picks up where you left off: same query,
+  // scope and row, with the query selected so typing starts afresh.
+  const RESTORE_WINDOW_MS = 60_000;
+  type Session = RootSnapshot & { scope: Scope; at: number };
+  let lastSession: Session | null = null;
+
+  /** The root list's state, even from inside an item's action list. */
+  function rootSnapshot(): RootSnapshot {
+    if (mode.type === "item") return mode.back;
+    if ((mode.type === "submenu" || mode.type === "prompt") && mode.parent) return mode.parent.back;
+    if (mode.type !== "root") return { query: "", key: null, idx: 0 };
+    const it = flatItems[selectedIdx];
+    return { query, key: it ? flatKey(it) : null, idx: selectedIdx };
+  }
+
   async function show() {
     const generation = ++openingGeneration;
+    const restore =
+      lastSession && Date.now() - lastSession.at < RESTORE_WINDOW_MS ? lastSession : null;
     open = true;
     commandPaletteState.open = true;
     cancelSearch();
     mode = { type: "root" };
-    query = "";
+    query = restore?.query ?? "";
+    scope = restore?.scope ?? "all";
     selectedIdx = 0;
     await tick();
     if (generation !== openingGeneration || !open) return;
     inputEl?.focus();
+    if (query) inputEl?.select();
     // The project switcher only needs projects. Module and folder metadata
     // can finish loading after the palette becomes usable.
     await ensureProjects();
     if (generation === openingGeneration && open && mode.type === "root") {
-      void runSearch(query);
+      runSearch(query);
+      if (restore) restoreSelection(restore);
     }
     void ensureCatalog();
   }
 
   function hide() {
+    if (open) lastSession = { ...rootSnapshot(), scope, at: Date.now() };
     openingGeneration++;
     open = false;
     commandPaletteState.open = false;
@@ -144,11 +220,26 @@
       hide();
       return;
     }
+    if ((mode.type === "submenu" || mode.type === "prompt") && mode.parent) {
+      mode = mode.parent;
+      query = "";
+      selectedIdx = 0;
+      inputEl?.focus();
+      return;
+    }
+    const back = mode.type === "item" ? mode.back : null;
     mode = { type: "root" };
-    query = "";
-    selectedIdx = 0;
-    void runSearch("");
+    query = back?.query ?? "";
+    runSearch(query);
+    if (back) restoreSelection(back);
     inputEl?.focus();
+  }
+
+  /** Put the cursor back on the row it was on, once the list is rebuilt. */
+  function restoreSelection(snap: RootSnapshot) {
+    selectedIdx = preserveSelection(snap.key, flatItems.map(flatKey), snap.idx);
+    cursorMoved = selectedIdx > 0;
+    scrollSelectedIntoView();
   }
 
   function enterAction(a: PaletteAction) {
@@ -157,9 +248,10 @@
       a.run();
       return;
     }
+    const parent = mode.type === "item" ? mode : undefined;
     if (a.children) {
       cancelSearch(); // a nav response must not land on top of the submenu
-      mode = { type: "submenu", action: a };
+      mode = { type: "submenu", action: a, parent };
       query = "";
       selectedIdx = 0;
       inputEl?.focus();
@@ -167,7 +259,7 @@
     }
     if (a.prompt) {
       cancelSearch();
-      mode = { type: "prompt", action: a };
+      mode = { type: "prompt", action: a, parent };
       query = a.prompt.initial ?? "";
       selectedIdx = 0;
       tick().then(() => inputEl?.select());
@@ -200,8 +292,9 @@
     projects: Project[];
     modules: Array<Module & { projectIdent: string }>;
     folders: Array<Folder & { projectIdent: string }>;
+    plans: Array<Plan & { projectIdent: string }>;
   };
-  let catalog = $state<Catalog>({ projects: [], modules: [], folders: [] });
+  let catalog = $state<Catalog>({ projects: [], modules: [], folders: [], plans: [] });
   let catalogAt = 0;
   let projectsAt = 0;
   const CATALOG_TTL = 60_000;
@@ -218,7 +311,7 @@
         if (!response.ok) return null;
         const projectsChanged = projectCatalogChanged(catalog.projects, response.data);
         catalog = projectsChanged
-          ? { projects: response.data, modules: [], folders: [] }
+          ? { projects: response.data, modules: [], folders: [], plans: [] }
           : { ...catalog, projects: response.data };
         if (projectsChanged) {
           catalogAt = 0;
@@ -244,19 +337,24 @@
       loadedGeneration = generation;
       const modules: Catalog["modules"] = [];
       const folders: Catalog["folders"] = [];
-      // Bound the fanout: two requests per project, four projects per batch.
+      const plans: Catalog["plans"] = [];
+      // Bound the fanout: three requests per project, four projects per batch.
       for (let start = 0; start < projects.length; start += 4) {
         if (!open || generation !== catalogGeneration) return;
         const batch = await Promise.all(
           projects.slice(start, start + 4).map(async (project) => {
-            const [mods, flds] = await Promise.all([
+            const [mods, flds, plns] = await Promise.all([
               listModules(project.id),
               listFolders(project.id),
+              listPlans(project.id, undefined, 50),
             ]);
-            return { project, mods, flds };
+            return { project, mods, flds, plns };
           }),
         );
-        for (const { project, mods, flds } of batch) {
+        for (const { project, mods, flds, plns } of batch) {
+          if (plns.ok) plans.push(...plns.data
+            .filter((plan) => plan.status !== "archived")
+            .map((plan) => ({ ...plan, projectIdent: project.identifier })));
           if (mods.ok) modules.push(...mods.data.map((mod) => ({
             ...mod, projectIdent: project.identifier,
           })));
@@ -266,9 +364,13 @@
         }
       }
       if (generation !== catalogGeneration) return;
-      catalog = { projects, modules, folders };
+      catalog = { projects, modules, folders, plans };
       catalogAt = Date.now();
-      if (open && mode.type === "root" && query.trim()) refreshCatalogSearch();
+      // A scoped empty query lists catalog rows (projects, plans), so it too
+      // needs a refresh once the catalog lands.
+      if (open && mode.type === "root" && (query.trim() || scope !== "all")) {
+        refreshCatalogSearch();
+      }
     })().finally(() => {
       catalogLoad = null;
       if (open && loadedGeneration !== null && loadedGeneration !== catalogGeneration) {
@@ -284,11 +386,15 @@
     kind: "issue" | "page" | "plan" | "project" | "module" | "folder";
     title: string;
     identifier?: string;
-    sub?: string;
-    subIsSnippet?: boolean;
+    /** Owning project's name, shown as the row's muted right column. */
+    project?: string;
+    /** Server FTS snippet with `**match**` markers: why a server hit matched. */
+    snippet?: string;
     emoji?: string | null;
     /** Issue status, when known, drawn as the row's icon. */
     status?: string;
+    /** Issue priority, when known, drawn as a small trailing icon. */
+    priority?: string;
     route: string;
     score: number;
     remote?: boolean;
@@ -297,6 +403,16 @@
     /** A recently viewed item, listed in its own group on an empty query. */
     recent?: boolean;
   };
+
+  /** Title runs with the query's matched characters marked. A reference
+   *  query ("34") names an identifier, so it marks nothing in titles. */
+  function titleSegments(title: string) {
+    const q = query.trim();
+    if (!q || (mode.type === "root" && parseRefQuery(q))) {
+      return [{ text: title, hit: false }];
+    }
+    return highlightSegments(title, matchRanges(q, title));
+  }
 
   type SnippetSegment = { text: string; highlighted: boolean };
 
@@ -348,23 +464,110 @@
   let searching = $state(false);
   let searchGen = 0;
 
-  // Universal actions, available from every view. Context actions
-  // (registered by the current route) list first since they're the more
-  // likely intent on a detail page.
-  const globalActions: PaletteAction[] = [
-    {
-      id: "new-project",
-      title: "New project",
-      run: () => navigate("/projects/new"),
-    },
-  ];
+  // Universal actions, available from every view. The first three are the
+  // empty palette's "what next": they stand in for the old wall of projects.
+  let globalActions = $derived.by<PaletteAction[]>(() => {
+    const here = activeProject();
+    const projectChildren = (go: (p: Project) => void): (() => PaletteActionChild[]) =>
+      () => catalog.projects.map((p) => ({
+        title: p.name,
+        emoji: p.emoji ?? "",
+        hint: p.identifier,
+        run: () => go(p),
+      }));
+    return [
+      here
+        ? {
+            id: "new-issue",
+            title: "New issue",
+            hint: here.name,
+            run: () => navigate(`/${here.identifier}/issues/new`),
+          }
+        : {
+            id: "new-issue",
+            title: "New issue…",
+            children: projectChildren((p) => navigate(`/${p.identifier}/issues/new`)),
+          },
+      here
+        ? {
+            id: "new-page",
+            title: "New page…",
+            hint: here.name,
+            prompt: {
+              placeholder: `New page title in ${here.name}`,
+              submit: (title: string) => void createPageIn(here, title),
+            },
+          }
+        : {
+            id: "new-page",
+            title: "New page…",
+            children: projectChildren((p) => navigate(`/${p.identifier}/pages`)),
+          },
+      {
+        id: "switch-project",
+        title: "Switch project…",
+        hint: here?.name,
+        children: () => catalog.projects.map((p) => ({
+          title: p.name,
+          emoji: p.emoji ?? "",
+          hint: p.id === here?.id ? "current" : p.identifier,
+          run: () => navigate(`/${p.identifier}/overview`),
+        })),
+      },
+      {
+        id: "new-project",
+        title: "New project",
+        run: () => navigate("/projects/new"),
+      },
+      here
+        ? {
+            id: "open-conventions",
+            title: "Open conventions",
+            hint: here.name,
+            run: () => navigate(conventionsRoute(here.identifier)),
+          }
+        : {
+            id: "open-conventions",
+            title: "Open conventions…",
+            children: projectChildren((p) => navigate(conventionsRoute(p.identifier))),
+          },
+    ];
+  });
 
+  async function createPageIn(project: Project, title: string) {
+    const res = await createPage({ project_id: project.id, title });
+    if (!res.ok) {
+      toast(`Couldn't create the page: ${res.error}`, { kind: "error" });
+      return;
+    }
+    refreshProjectModel(project.id);
+    navigate(`/${project.identifier}/pages/${res.data.id}`);
+  }
+
+  const ACTION_ICONS: Record<string, typeof Zap> = {
+    "new-issue": SquarePen,
+    "new-page": FilePlus,
+    "switch-project": ArrowLeftRight,
+    "new-project": FolderPlus,
+    "open-conventions": ScrollText,
+    "item-open": CornerDownLeft,
+    "item-new-tab": ExternalLink,
+    "item-copy-link": Link,
+    "item-copy-id": Hash,
+    "item-status": CircleDot,
+    "item-priority": SignalHigh,
+  };
+
+  // Context actions (registered by the current route) list first: on a
+  // detail page they're the more likely intent.
   let allActions = $derived([...actions, ...globalActions]);
 
   // Actions matched against the query (root mode only). Empty query
-  // lists them all; they render above navigation results.
+  // lists them all.
   let actionHits = $derived.by(() => {
-    if (mode.type !== "root") return [] as PaletteAction[];
+    if (mode.type !== "root" || (scope !== "all" && scope !== "action")) {
+      return [] as PaletteAction[];
+    }
     const q = query.trim();
     if (!q) return allActions;
     // A reference is navigation. Actions list above results, so letting
@@ -391,9 +594,6 @@
   // matches (especially on detail pages, where Actions already sit on
   // top). GROUP_ORDER only breaks ties.
   let grouped = $derived.by(() => {
-    // Nav results sit after the action list in the flat selection order.
-    let flatIdx = mode.type === "root" ? actionHits.length : 0;
-    const recent = results.filter((r) => r.recent);
     const groups = [false, true].flatMap((remote) => {
       const section = GROUP_ORDER.map((kind, gi) => {
         const rs = results.filter(
@@ -403,7 +603,7 @@
       }).filter((g) => g.rs.length > 0);
       return section.sort((a, b) => b.best - a.best || a.gi - b.gi);
     });
-    const labelled = groups.map((g) => ({
+    return groups.map((g) => ({
       label: g.remote
         ? g.rs.some((r) => r.partial)
           ? `${GROUP_LABEL[g.kind]} (server, partial matches)`
@@ -411,12 +611,49 @@
         : GROUP_LABEL[g.kind],
       rs: g.rs,
     }));
-    if (recent.length > 0) labelled.unshift({ label: "Recent", rs: recent });
-    return labelled.map((g) => ({
-      label: g.label,
-      entries: g.rs.map((r) => ({ r, flatIdx: flatIdx++ })),
-    }));
   });
+
+  type Section = { label: string; entries: Array<{ it: FlatItem; flatIdx: number }> };
+
+  /** Everything the list shows, in display order, each row numbered in the
+   *  flat keyboard order. An empty query leads with recents and follows
+   *  with actions; a typed one leads with the actions it matched. */
+  let sections = $derived.by<Section[]>(() => {
+    const raw: Array<{ label: string; items: FlatItem[] }> = [];
+    if (mode.type === "submenu") {
+      raw.push({ label: "", items: childHits.map((c) => ({ t: "child" as const, c })) });
+    } else if (mode.type === "item") {
+      raw.push({ label: "", items: itemHits.map((a) => ({ t: "action" as const, a })) });
+    } else if (mode.type === "root") {
+      const actionSection = {
+        label: "Actions",
+        items: actionHits.map((a) => ({ t: "action" as const, a })),
+      };
+      const inScope = (r: PaletteResult) => scope === "all" || r.kind === scope;
+      const recent = results.filter((r) => r.recent && inScope(r));
+      if (!query.trim()) {
+        raw.push({ label: "Recent", items: recent.map((r) => ({ t: "nav" as const, r })) });
+      }
+      raw.push(actionSection);
+      for (const g of grouped) {
+        raw.push({
+          label: g.label,
+          items: g.rs.filter(inScope).map((r) => ({ t: "nav" as const, r })),
+        });
+      }
+    }
+    let flatIdx = 0;
+    return raw
+      .filter((sec) => sec.items.length > 0)
+      .map((sec) => ({
+        label: sec.label,
+        entries: sec.items.map((it) => ({ it, flatIdx: flatIdx++ })),
+      }));
+  });
+
+  function projectName(ident: string): string {
+    return projectByIdent(ident)?.name ?? ident;
+  }
 
   function projectByIdent(ident: string): Project | undefined {
     return catalog.projects.find(
@@ -440,15 +677,16 @@
 
   function issueResult(
     project: Project,
-    issue: { title: string; identifier: string; status: string },
+    issue: { title: string; identifier: string; status: string; priority?: string },
     score: number,
   ): PaletteResult {
     return {
       kind: "issue",
       title: issue.title,
       identifier: issue.identifier,
-      sub: project.name,
+      project: project.name,
       status: issue.status,
+      priority: issue.priority,
       route: `/${project.identifier}/issues/${issue.identifier}`,
       score,
     };
@@ -471,8 +709,8 @@
           kind: "page",
           title: page.title,
           identifier: page.identifier,
-          sub: project.name,
-          route: `/${project.identifier}/pages/${page.id}`,
+          project: project.name,
+          route: pageRoute(project.identifier, page),
           score,
         }
       : null;
@@ -505,8 +743,8 @@
             kind: "page",
             title: page.title,
             identifier: page.identifier,
-            sub: project.name,
-            route: `/${project.identifier}/pages/${page.id}`,
+            project: project.name,
+            route: pageRoute(project.identifier, page),
             score: refScore(ref, project),
           }]
         : [];
@@ -570,9 +808,22 @@
         hits.push({
           kind: "module",
           title: mod.name,
-          sub: mod.projectIdent,
+          project: projectName(mod.projectIdent),
           emoji: mod.emoji,
           route: `/${mod.projectIdent}/modules/${mod.id}`,
+          score: m.score,
+        });
+      }
+    }
+    for (const plan of catalog.plans) {
+      const m = fuzzyMatch(q, plan.title);
+      if (m && m.score >= 0.3) {
+        hits.push({
+          kind: "plan",
+          title: plan.title,
+          identifier: plan.identifier,
+          project: projectName(plan.projectIdent),
+          route: `/${plan.projectIdent}/plans/${plan.id}`,
           score: m.score,
         });
       }
@@ -583,7 +834,7 @@
         hits.push({
           kind: "folder",
           title: f.name,
-          sub: f.projectIdent,
+          project: projectName(f.projectIdent),
           route: `/${f.projectIdent}/pages`,
           score: m.score,
         });
@@ -626,11 +877,12 @@
       kind: doc.kind,
       title: doc.title,
       identifier: doc.identifier,
-      sub: doc.preview || project.name,
+      project: project.name,
       status: doc.kind === "issue" ? doc.status : undefined,
+      priority: doc.kind === "issue" ? doc.priority : undefined,
       route:
         doc.kind === "page"
-          ? `/${project.identifier}/pages/${doc.id}`
+          ? pageRoute(project.identifier, doc)
           : `/${project.identifier}/issues/${doc.identifier}`,
       score: localScoreToPaletteScore(score),
     }));
@@ -681,6 +933,59 @@
 
   const RECENT_CAP = 5;
 
+  /** What a scope lists before anything is typed: the current project's
+   *  latest issues or pages, plans (current project first), or every
+   *  project. "All" and "Actions" browse nothing extra. */
+  function scopeBrowse(): PaletteResult[] {
+    if (scope === "project") {
+      return catalog.projects.map((p) => ({
+        kind: "project" as const,
+        title: p.name,
+        identifier: p.identifier,
+        emoji: p.emoji,
+        route: `/${p.identifier}/overview`,
+        score: 1,
+      }));
+    }
+    const here = activeProject();
+    if (scope === "plan") {
+      const ident = here?.identifier.toLowerCase();
+      return [...catalog.plans]
+        .sort((a, b) =>
+          Number(b.projectIdent.toLowerCase() === ident) -
+            Number(a.projectIdent.toLowerCase() === ident) ||
+          (a.updated_at < b.updated_at ? 1 : -1))
+        .slice(0, GROUP_CAP)
+        .map((plan) => ({
+          kind: "plan" as const,
+          title: plan.title,
+          identifier: plan.identifier,
+          project: projectName(plan.projectIdent),
+          route: `/${plan.projectIdent}/plans/${plan.id}`,
+          score: 1,
+        }));
+    }
+    if ((scope !== "issue" && scope !== "page") || !here) return [];
+    const model = getProjectModel(here.id);
+    if (model.status !== "ready") return [];
+    const rows = scope === "issue" ? model.issueList : model.pageList;
+    return [...rows]
+      .sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1))
+      .slice(0, GROUP_CAP)
+      .map((row) => ({
+        kind: row.kind,
+        title: row.title,
+        identifier: row.identifier,
+        project: here.name,
+        status: row.kind === "issue" ? row.status : undefined,
+        priority: row.kind === "issue" ? row.priority : undefined,
+        route: row.kind === "page"
+          ? pageRoute(here.identifier, row)
+          : `/${here.identifier}/issues/${row.identifier}`,
+        score: 1,
+      }));
+  }
+
   /** Recently viewed items for the empty palette, minus the one on screen.
    *  Titles and statuses refresh from a warm replica when there is one, and
    *  an item that replica no longer has is dropped as deleted or moved. */
@@ -698,7 +1003,7 @@
         kind: e.type,
         title: e.title,
         identifier: e.identifier,
-        sub: project?.name ?? e.project,
+        project: project?.name ?? e.project,
         route: path,
         score: 1,
         recent: true,
@@ -711,6 +1016,7 @@
           if (!row) continue;
           r.title = row.title;
           r.status = row.status;
+          r.priority = row.priority;
         } else {
           const row = model.pages.get(Number(e.routeId));
           if (!row) continue;
@@ -742,23 +1048,17 @@
     const trimmed = q.trim();
     cursorMoved = false;
 
-    // Empty query: jump back to something recent, or switch project.
+    // Empty query: jump back to something recent; actions follow.
     if (!trimmed) {
       pendingQuery = "";
       pendingLocal = [];
       pendingCatalog = [];
       pendingProjectIdent = activeProjectIdent;
-      results = [
-        ...recentResults(),
-        ...catalog.projects.map((p) => ({
-          kind: "project" as const,
-          title: p.name,
-          identifier: p.identifier,
-          emoji: p.emoji,
-          route: `/${p.identifier}/overview`,
-          score: 1,
-        })),
-      ];
+      // Projects are one "Switch project…" away rather than a wall here,
+      // unless a scope asks to browse a kind.
+      const recent = recentResults();
+      const taken = new Set(recent.map(resultKey));
+      results = [...recent, ...scopeBrowse().filter((r) => !taken.has(resultKey(r)))];
       selectedIdx = 0;
       return 0;
     }
@@ -854,8 +1154,8 @@
           kind: r.result_type === "page" ? "page" : "issue",
           title: r.title,
           identifier: r.identifier ?? undefined,
-          sub: r.snippet || project?.name,
-          subIsSnippet: Boolean(r.snippet),
+          project: project?.name,
+          snippet: r.snippet || undefined,
           route,
           score: 1 - i * 0.03,
           remote: true,
@@ -924,7 +1224,7 @@
     cancelSearch();
     const gen = searchGen;
     const local = runLocal(q);
-    if (!q.trim()) return;
+    if (!q.trim() || !scopeWantsServer()) return;
     void runRemote(q, gen, local < LOCAL_HIT_SERVER_THRESHOLD);
   }
 
@@ -943,15 +1243,15 @@
   let debounce: ReturnType<typeof setTimeout> | null = null;
   function onInput() {
     if (mode.type === "prompt") return; // prompt input isn't a search
-    if (mode.type === "submenu") {
-      selectedIdx = 0; // childHits derives from query directly
+    if (mode.type === "submenu" || mode.type === "item") {
+      selectedIdx = 0; // childHits and itemHits derive from query directly
       return;
     }
     cancelSearch();
     const gen = searchGen;
     const q = query;
     const local = runLocal(q);
-    if (!q.trim()) return;
+    if (!q.trim() || !scopeWantsServer()) return;
     const fire = () => {
       if (debounce) clearTimeout(debounce);
       debounce = null;
@@ -969,20 +1269,279 @@
     | { t: "nav"; r: PaletteResult }
     | { t: "child"; c: PaletteActionChild };
 
-  let flatItems = $derived.by<FlatItem[]>(() => {
-    if (mode.type === "submenu") {
-      return childHits.map((c) => ({ t: "child" as const, c }));
+  let flatItems = $derived<FlatItem[]>(
+    sections.flatMap((sec) => sec.entries.map((e) => e.it)),
+  );
+
+  // ── Item actions (Ctrl/⌘ .) ──────────────────────────
+
+  function absoluteLink(path: string): string {
+    return `${location.origin}${location.pathname}${location.search}#${path}`;
+  }
+
+  async function issueIdFor(r: PaletteResult): Promise<number | null> {
+    const project = resultProject(r);
+    const want = r.identifier?.toLowerCase();
+    const row = project
+      ? peekProjectModel(project.id)?.issueList.find((i) => i.identifier.toLowerCase() === want)
+      : undefined;
+    if (row) return row.id;
+    if (!r.identifier) return null;
+    const res = await resolveIssue(r.identifier);
+    return res.ok ? res.data.id : null;
+  }
+
+  async function updateResultIssue(r: PaletteResult, patch: { status?: string; priority?: string }) {
+    const id = await issueIdFor(r);
+    if (id === null) {
+      toast(`Couldn't find ${r.identifier}`, { kind: "error" });
+      return;
     }
-    if (mode.type === "prompt") return [];
-    return [
-      ...actionHits.map((a) => ({ t: "action" as const, a })),
-      ...grouped.flatMap((g) => g.entries.map((e) => ({ t: "nav" as const, r: e.r }))),
+    const res = await updateIssue(id, patch);
+    if (!res.ok) {
+      toast(`Couldn't update ${r.identifier}: ${res.error}`, { kind: "error" });
+      return;
+    }
+    const [field, value] = Object.entries(patch)[0] ?? ["", ""];
+    toast(`${r.identifier} ${field} set to ${value}`, { kind: "info", duration: 2500 });
+    delete fetchedPreview[r.route];
+    refreshProjectModel(resultProject(r)?.id);
+  }
+
+  /** The actions one result offers. Status and priority only for issues;
+   *  the server still decides whether the caller may change them. */
+  function itemActions(r: PaletteResult): PaletteAction[] {
+    const noun = KIND_NOUN[r.kind].toLowerCase();
+    const list: PaletteAction[] = [
+      { id: "item-open", title: "Open", keys: ["↵"], run: () => navigate(r.route) },
+      {
+        id: "item-new-tab",
+        title: "Open in new tab",
+        keys: [`${modKey} ↵`],
+        run: () => openInNewTab(r.route),
+      },
+      {
+        id: "item-copy-link",
+        title: "Copy link",
+        run: () => void copyToClipboard(absoluteLink(r.route), `link to ${r.identifier ?? noun}`),
+      },
     ];
+    if (r.identifier) {
+      list.push({
+        id: "item-copy-id",
+        title: "Copy identifier",
+        hint: r.identifier,
+        run: () => void copyToClipboard(r.identifier!, r.identifier),
+      });
+    }
+    if (r.kind === "issue" && r.identifier) {
+      const known = modelDetail(r) ?? fetchedPreview[r.route];
+      const status = known?.status ?? r.status;
+      const priority = known?.priority ?? r.priority;
+      list.push(
+        {
+          id: "item-status",
+          title: "Set status…",
+          hint: status,
+          children: () => STATUSES.map((s) => ({
+            title: s,
+            status: s,
+            hint: s === status ? "current" : undefined,
+            run: () => void updateResultIssue(r, { status: s }),
+          })),
+        },
+        {
+          id: "item-priority",
+          title: "Set priority…",
+          hint: priority,
+          children: () => PRIORITIES.map((p) => ({
+            title: p === "none" ? "No priority" : p,
+            priority: p,
+            hint: p === priority ? "current" : undefined,
+            run: () => void updateResultIssue(r, { priority: p }),
+          })),
+        },
+      );
+    }
+    return list;
+  }
+
+  function openItemActions() {
+    if (mode.type !== "root") return;
+    const it = flatItems[selectedIdx];
+    if (it?.t !== "nav") return;
+    cancelSearch();
+    mode = {
+      type: "item",
+      result: it.r,
+      back: { query, key: flatKey(it), idx: selectedIdx },
+    };
+    query = "";
+    selectedIdx = 0;
+    inputEl?.focus();
+  }
+
+  let itemHits = $derived.by(() => {
+    if (mode.type !== "item") return [] as PaletteAction[];
+    const all = itemActions(mode.result);
+    const q = query.trim();
+    if (!q) return all;
+    return all.filter((a) => (fuzzyMatch(q, a.title)?.score ?? 0) >= 0.3);
   });
 
-  // ⌘ on Mac, Ctrl elsewhere, for the footer hint.
+  /** Breadcrumb for the input row outside the root list. */
+  let crumb = $derived.by(() => {
+    if (mode.type === "root") return "";
+    const itemLabel = (m: ItemMode) => m.result.identifier ?? m.result.title;
+    if (mode.type === "item") return itemLabel(mode);
+    const title = mode.action.title.replace(/…$/, "");
+    return mode.parent ? `${itemLabel(mode.parent)} · ${title}` : title;
+  });
+
+  // ── Preview ──────────────────────────────────────────
+  //
+  // The selected issue or page, described from the warm read model when it
+  // has the row, otherwise fetched once (debounced, cached per route) so a
+  // server hit from another project still gets a real preview.
+
+  type PreviewDetail = {
+    status?: string;
+    priority?: string;
+    assignees?: IssueAssignee[];
+    needsHuman?: boolean;
+    labels?: string[];
+    text?: string;
+  };
+
+  let fetchedPreview = $state<Record<string, PreviewDetail>>({});
+  let previewTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Markdown flattened to a few readable sentences. */
+  function plainText(markdown: string, cap = 320): string {
+    const flat = markdown
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/^#+\s*/gm, "")
+      .replace(/[*_`>~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    return flat.length > cap ? `${flat.slice(0, cap).trimEnd()}…` : flat;
+  }
+
+  function resultProject(r: PaletteResult): Project | null {
+    const ident = r.route.split("/")[1] ?? "";
+    return projectByIdent(ident) ?? cachedProject(ident);
+  }
+
+  /** What the warm read model knows, or null to fetch. */
+  function modelDetail(r: PaletteResult): PreviewDetail | null {
+    const project = resultProject(r);
+    const model = project ? peekProjectModel(project.id) : null;
+    if (model?.status !== "ready") return null;
+    if (r.kind === "issue" && r.identifier) {
+      const want = r.identifier.toLowerCase();
+      const row = model.issueList.find((i) => i.identifier.toLowerCase() === want);
+      return row
+        ? {
+            status: row.status,
+            priority: row.priority,
+            assignees: row.assignees ?? [],
+            needsHuman: row.needs_human ?? false,
+            labels: row.labels,
+            text: row.preview,
+          }
+        : null;
+    }
+    if (r.kind === "page") {
+      const row = model.pages.get(Number(r.route.split("/").pop()));
+      return row ? { labels: row.labels, text: row.preview } : null;
+    }
+    return null;
+  }
+
+  let selectedItem = $derived(flatItems[selectedIdx] ?? null);
+  let showPreview = $derived(
+    wide && (mode.type === "root" || mode.type === "item") && flatItems.length > 0,
+  );
+
+  let preview = $derived.by(() => {
+    const it = selectedItem;
+    // An item's action list keeps previewing the item it acts on.
+    const r = mode.type === "item" ? mode.result : it?.t === "nav" ? it.r : null;
+    if (!showPreview || !r) return null;
+    const detail =
+      r.kind === "issue" || r.kind === "page"
+        ? (modelDetail(r) ?? fetchedPreview[r.route] ?? null)
+        : null;
+    const project = resultProject(r);
+    return {
+      r,
+      projectName: r.kind === "project" ? null : (r.project ?? project?.name ?? null),
+      description: r.kind === "project"
+        ? (catalog.projects.find((p) => p.identifier === r.identifier)?.description ?? "")
+        : "",
+      detail,
+      pending: (r.kind === "issue" || r.kind === "page") && !detail,
+    };
+  });
+
+  // Fetch a preview the model could not answer, once the cursor rests.
+  $effect(() => {
+    const p = preview;
+    if (previewTimer) clearTimeout(previewTimer);
+    previewTimer = null;
+    if (!p?.pending) return;
+    const r = p.r;
+    previewTimer = setTimeout(async () => {
+      previewTimer = null;
+      if (r.kind === "issue" && r.identifier) {
+        const res = await resolveIssue(r.identifier);
+        if (!res.ok) return;
+        fetchedPreview[r.route] = {
+          status: res.data.status,
+          priority: res.data.priority,
+          assignees: res.data.assignees ?? [],
+          needsHuman: res.data.needs_human ?? false,
+          labels: res.data.labels,
+          text: plainText(res.data.description ?? ""),
+        };
+      } else if (r.kind === "page") {
+        const res = await getPage(Number(r.route.split("/").pop()));
+        if (!res.ok) return;
+        fetchedPreview[r.route] = { labels: res.data.labels, text: plainText(res.data.content ?? "") };
+      }
+    }, 150);
+    return () => {
+      if (previewTimer) clearTimeout(previewTimer);
+      previewTimer = null;
+    };
+  });
+
+  function capitalize(v: string): string {
+    return v ? v[0].toUpperCase() + v.slice(1) : v;
+  }
+
+  /** Who the issue is for, in the issue view's words. */
+  function assigneeText(d: PreviewDetail): string {
+    const people = (d.assignees ?? []).map((a) => a.display_name || a.username);
+    if (people.length > 0) return people.join(", ");
+    return d.needsHuman ? "Any person" : "Any agent";
+  }
+
+  const KIND_NOUN: Record<PaletteResult["kind"], string> = {
+    issue: "Issue",
+    page: "Page",
+    plan: "Plan",
+    project: "Project",
+    module: "Module",
+    folder: "Folder",
+  };
+
+  // ⌘ on Mac, Ctrl elsewhere, for the footer keycaps.
   const isMac =
     typeof navigator !== "undefined" && /Mac|iP(hone|ad|od)/.test(navigator.platform);
+  const modKey = isMac ? "⌘" : "Ctrl";
 
   /** Routes are hash paths, so a new tab is this page with another hash. */
   function openInNewTab(path: string) {
@@ -1003,6 +1562,17 @@
   }
 
   function onInputKeydown(e: KeyboardEvent) {
+    if (e.key === "Tab") {
+      // The palette is modal: Tab cycles the scope instead of leaving it.
+      e.preventDefault();
+      if (mode.type === "root") cycleScope(e.shiftKey ? -1 : 1);
+      return;
+    }
+    if (e.key === "." && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      openItemActions();
+      return;
+    }
     if (mode.type === "prompt") {
       if (e.key === "Enter") {
         e.preventDefault();
@@ -1033,7 +1603,7 @@
       }
       const it = flatItems[selectedIdx];
       if (it) pickItem(it, newTab);
-    } else if (e.key === "Backspace" && !query && mode.type === "submenu") {
+    } else if (e.key === "Backspace" && !query && (mode.type === "submenu" || mode.type === "item")) {
       e.preventDefault();
       stepBack();
     }
@@ -1066,9 +1636,11 @@
          the input at the top, above the keyboard, with the results between
          them — which is also what every native search surface does. -->
     <div
-      class="w-full h-full flex flex-col bg-[var(--surface)]
+      data-command-palette
+      class="command-palette w-full h-full flex flex-col bg-[var(--surface)]
              border-[var(--border)] shadow-[0_16px_48px_rgba(0,0,0,0.28)] overflow-hidden
-             sm:h-auto sm:max-w-[580px] sm:border sm:rounded-xl"
+             sm:h-auto sm:border sm:rounded-xl
+             {wide && mode.type !== 'prompt' ? 'sm:max-w-[880px]' : 'sm:max-w-[640px]'}"
       onclick={(e) => e.stopPropagation()}
     >
       <!-- Input row -->
@@ -1079,15 +1651,9 @@
         {#if mode.type === "root"}
           <Search size={15} class="shrink-0 text-[var(--text-faint)]" />
         {:else}
-          <Zap size={15} class="shrink-0 text-[var(--accent)]" />
-          <!-- Breadcrumb chip: which action's submenu/prompt this is. -->
-          <span
-            class="shrink-0 text-caption font-medium text-[var(--accent)]
-                   bg-[var(--accent-subtle)] px-2 py-0.5 rounded-full
-                   whitespace-nowrap"
-          >
-            {mode.action.title.replace(/…$/, "")}
-          </span>
+          <Zap size={15} class="shrink-0 text-[var(--palette-accent)]" />
+          <!-- Breadcrumb chip: which item, submenu or prompt this is. -->
+          <span class="palette-crumb shrink-0 max-w-[60%] truncate">{crumb}</span>
         {/if}
         <input
           bind:this={inputEl}
@@ -1097,23 +1663,26 @@
                  text-[var(--text)] placeholder:text-[var(--text-faint)]"
           placeholder={mode.type === "prompt"
             ? (mode.action.prompt?.placeholder ?? "Type a value…")
-            : mode.type === "submenu"
+            : mode.type === "submenu" || mode.type === "item"
               ? "Filter…"
-              : narrow
-                ? "Jump or act…"
-                : "Jump or act… (try 34, OMN156, doc 3, or “status”)"}
+              : "Search or jump to…"}
           oninput={onInput}
           onkeydown={onInputKeydown}
         />
-        <!-- The `esc` hint means nothing without a keyboard, so on phones it
-             is swapped for a real close control (LIF-227). -->
-        <kbd
-          class="hidden sm:block px-1.5 py-0.5 rounded border border-[var(--border)]
-                 bg-[var(--bg-subtle)] text-[var(--text-faint)]
-                 font-mono text-micro leading-none shrink-0"
-        >
-          esc
-        </kbd>
+        {#if mode.type === "root"}
+          <button
+            type="button"
+            data-palette-scope
+            class="palette-scope shrink-0"
+            title="Change scope (Tab)"
+            aria-label="Scope: {scopeLabel}. Change with Tab"
+            onclick={() => cycleScope(1)}
+          >
+            {scopeLabel}<ChevronsUpDown size={12} aria-hidden="true" />
+          </button>
+        {/if}
+        <!-- Esc is in the footer legend; phones have no keyboard, so they get
+             a real close control instead (LIF-227). -->
         <button
           class="sm:hidden size-11 -mr-2 shrink-0 grid place-items-center rounded-lg
                  text-[var(--text-muted)] active:bg-[var(--bg-subtle)] transition-colors"
@@ -1125,194 +1694,287 @@
       </div>
 
       <!-- Results -->
-      {#if mode.type === "prompt"}
-        <p class="px-4 py-3 text-caption text-[var(--text-faint)]">
-          Enter to save · Esc to cancel
-        </p>
-      {:else}
+      {#if mode.type !== "prompt"}
+      <div class="flex-1 min-h-0 flex sm:flex-none">
       <div
-        class="flex-1 min-h-0 overflow-y-auto overscroll-contain py-1.5
-               pb-[env(safe-area-inset-bottom)] sm:flex-none sm:pb-1.5 sm:max-h-[420px]"
+        class="flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain py-1
+               pb-[env(safe-area-inset-bottom)] sm:pb-1 sm:max-h-[420px]"
+        role="listbox"
+        aria-label="Results"
         bind:this={listEl}
       >
+        {#if mode.type === "root" && !query}
+          <!-- Syntax tips live here rather than in the placeholder: they are
+               only useful before the first keystroke. -->
+          <p
+            data-palette-hint
+            class="px-4 pt-1.5 pb-1 text-caption text-[var(--text-faint)] truncate"
+          >
+            <code class="palette-code">34</code>{#if !narrow} or <code class="palette-code">OMN-156</code>{/if}
+            jumps to an issue, <code class="palette-code">doc 3</code> to a page{#if !narrow},
+              <kbd class="palette-code">Tab</kbd> changes scope{/if}
+          </p>
+        {/if}
         {#if flatItems.length === 0}
           <p class="px-4 py-6 text-center text-body-sm text-[var(--text-faint)]">
             {searching
               ? "Searching…"
               : query.trim()
                 ? `Nothing matches “${query.trim()}”`
-                : mode.type === "submenu"
-                  ? "Nothing here"
-                  : "No projects yet"}
+                : "Nothing here"}
           </p>
-        {:else if mode.type === "submenu"}
-          {#each childHits as c, i (c.title)}
-            <button
-              class="w-full flex items-center gap-2.5 px-4 py-2 text-left
-                     transition-colors
-                     {i === selectedIdx
-                ? 'bg-[var(--accent-subtle)]'
-                : 'hover:bg-[var(--bg-subtle)]'}"
-              data-flat-idx={i}
-              onclick={() => pickItem({ t: "child", c })}
-              onmouseenter={() => { selectedIdx = i; }}
-            >
-              <span class="size-5 flex items-center justify-center shrink-0">
-                {#if c.status !== undefined}
-                  <StatusIcon status={c.status} size={14} />
-                {:else if c.priority !== undefined}
-                  <PriorityIcon priority={c.priority} size={14} />
-                {:else if c.color}
-                  <span
-                    class="size-2.5 rounded-full"
-                    style="background: {safeLabelColor(c.color)}"
-                  ></span>
-                {/if}
-              </span>
-              <span class="flex-1 text-body text-[var(--text)] capitalize truncate">
-                {c.title}
-              </span>
-              {#if c.hint}
-                <span class="text-micro text-[var(--text-faint)] shrink-0">
-                  {c.hint}
-                </span>
-              {/if}
-              {#if i === selectedIdx}
-                <CornerDownLeft size={12} class="shrink-0 text-[var(--text-faint)]" />
-              {/if}
-            </button>
-          {/each}
         {:else}
-          <!-- Context actions first: on a detail page they're the most
-               likely intent. -->
-          {#if actionHits.length > 0}
-            <div
-              class="px-4 pt-2 pb-1 text-micro font-semibold uppercase
-                     tracking-widest text-[var(--text-faint)]"
-            >
-              Actions
-            </div>
-            {#each actionHits as a, i (a.id)}
-              <button
-                class="w-full flex items-center gap-2.5 px-4 py-2 text-left
-                       transition-colors
-                       {i === selectedIdx
-                  ? 'bg-[var(--accent-subtle)]'
-                  : 'hover:bg-[var(--bg-subtle)]'}"
-                data-flat-idx={i}
-                onclick={() => pickItem({ t: "action", a })}
-                onmouseenter={() => { selectedIdx = i; }}
-              >
-                <span class="size-5 flex items-center justify-center shrink-0 text-[var(--accent)]">
-                  <Zap size={14} />
-                </span>
-                <span class="flex-1 text-body text-[var(--text)] truncate">
-                  {a.title}
-                </span>
-                {#if a.hint}
-                  <span class="text-micro text-[var(--text-faint)] capitalize shrink-0">
-                    {a.hint}
-                  </span>
-                {/if}
-                {#if a.children}
-                  <ChevronRight size={12} class="shrink-0 text-[var(--text-faint)]" />
-                {:else if i === selectedIdx}
-                  <CornerDownLeft size={12} class="shrink-0 text-[var(--text-faint)]" />
-                {/if}
-              </button>
-            {/each}
-          {/if}
-          {#each grouped as group (group.label)}
-            <div
-              class="px-4 pt-2 pb-1 text-micro font-semibold uppercase
-                     tracking-widest text-[var(--text-faint)]"
-            >
-              {group.label}
-            </div>
-            {#each group.entries as { r, flatIdx } (r.route + (r.identifier ?? r.title))}
-              <button
-                class="w-full flex items-center gap-2.5 px-4 py-2 text-left
-                       transition-colors
-                       {flatIdx === selectedIdx
-                  ? 'bg-[var(--accent-subtle)]'
-                  : 'hover:bg-[var(--bg-subtle)]'}"
-                data-flat-idx={flatIdx}
-                onclick={(e) => pickItem({ t: "nav", r }, e.metaKey || e.ctrlKey)}
-                onmousedown={(e) => { if (e.button === 1) e.preventDefault(); }}
-                onauxclick={(e) => {
-                  if (e.button !== 1) return;
-                  e.preventDefault();
-                  pickItem({ t: "nav", r }, true);
-                }}
-                onmouseenter={() => { selectedIdx = flatIdx; }}
-              >
-                <!-- Kind icon (project/module emoji wins when set) -->
-                <span class="size-5 flex items-center justify-center shrink-0 text-[var(--text-faint)]">
-                  {#if r.emoji}
-                    <ProjectIcon value={r.emoji} size={15} />
-                  {:else if r.kind === "issue" && r.status}
-                    <StatusIcon status={r.status} size={14} />
-                  {:else if r.kind === "issue"}
-                    <CircleDot size={14} />
-                  {:else if r.kind === "page"}
-                    <FileText size={14} />
-                  {:else if r.kind === "plan"}
-                    <ListChecks size={14} />
-                  {:else if r.kind === "module"}
-                    <Layers size={14} />
-                  {:else if r.kind === "folder"}
-                    <FolderClosed size={14} />
-                  {:else}
-                    <Box size={14} />
-                  {/if}
-                </span>
-
-                <span class="flex-1 min-w-0 flex flex-col gap-0.5">
-                  <span class="w-full text-body text-[var(--text)] truncate">
-                    {r.title}
-                  </span>
-                  {#if r.sub}
-                    <span class="w-full text-caption text-[var(--text-faint)] truncate">
-                      {#if r.subIsSnippet}
-                        {#each snippetSegments(r.sub) as segment}
-                          {#if segment.highlighted}
-                            <span class="font-medium text-[var(--text-muted)]">{segment.text}</span>
-                          {:else}
-                            {segment.text}
-                          {/if}
-                        {/each}
-                      {:else}
-                        {r.sub}
-                      {/if}
-                    </span>
-                  {/if}
-                </span>
-
-                {#if r.identifier}
-                  <span class="font-mono text-micro text-[var(--text-faint)] shrink-0">
-                    {r.identifier}
-                  </span>
-                {/if}
-                {#if flatIdx === selectedIdx}
-                  <CornerDownLeft size={12} class="shrink-0 text-[var(--text-faint)]" />
-                {/if}
-              </button>
+          {#each sections as section, si (section.label + si)}
+            {#if section.label}
+              <div class="palette-section">{section.label}</div>
+            {/if}
+            {#each section.entries as { it, flatIdx } (flatKey(it))}
+              {@render row(it, flatIdx)}
             {/each}
           {/each}
         {/if}
       </div>
-      {#if mode.type === "root" && flatItems.length > 0}
+      {#if showPreview}
+        {@render previewPane()}
+      {/if}
+      </div>
+      {/if}
+      {#if mode.type === "prompt" || flatItems.length > 0}
         <!-- Keyboard legend; phones have no keyboard to hint at. -->
         <div
-          class="hidden sm:flex shrink-0 items-center gap-4 px-4 py-1.5 border-t border-[var(--border)]
-                 text-micro text-[var(--text-faint)]"
+          data-palette-footer
+          class="hidden sm:flex shrink-0 items-center gap-4 px-3 py-2 border-t border-[var(--border)]
+                 text-caption text-[var(--text-faint)]"
         >
-          <span><kbd class="font-mono">↑↓</kbd> move</span>
-          <span><kbd class="font-mono">↵</kbd> open</span>
-          <span><kbd class="font-mono">{isMac ? "⌘" : "Ctrl"}↵</kbd> new tab</span>
+          {#if mode.type === "prompt"}
+            <span class="palette-legend"><kbd class="palette-key">↵</kbd> Save</span>
+          {:else}
+            <span class="palette-legend">
+              <kbd class="palette-key" aria-label="Up">↑</kbd><kbd class="palette-key" aria-label="Down">↓</kbd>
+              Navigate
+            </span>
+            <span class="palette-legend">
+              <kbd class="palette-key">↵</kbd> {mode.type === "root" ? "Open" : "Select"}
+            </span>
+            {#if mode.type === "root"}
+              <span class="palette-legend">
+                <kbd class="palette-key">{modKey} ↵</kbd> New tab
+              </span>
+              {#if selectedItem?.t === "nav"}
+                <span class="palette-legend">
+                  <kbd class="palette-key">{modKey} .</kbd> Actions
+                </span>
+              {/if}
+              {#if wide}
+                <span class="palette-legend">
+                  <kbd class="palette-key">Tab</kbd> Scope
+                </span>
+              {/if}
+            {/if}
+          {/if}
+          <span class="palette-legend ml-auto">
+            <kbd class="palette-key">Esc</kbd>
+            {mode.type === "root" ? "Close" : mode.type === "prompt" ? "Cancel" : "Back"}
+          </span>
         </div>
-      {/if}
       {/if}
     </div>
   </div>
 {/if}
+
+{#snippet row(it: FlatItem, flatIdx: number)}
+  <button
+    class="palette-row mx-1.5 w-[calc(100%-0.75rem)] h-9 flex items-center gap-2.5 px-2.5
+           rounded-md text-left"
+    role="option"
+    aria-selected={flatIdx === selectedIdx}
+    data-flat-idx={flatIdx}
+    data-kind={it.t === "nav" ? it.r.kind : it.t}
+    onclick={(e) => pickItem(it, it.t === "nav" && (e.metaKey || e.ctrlKey))}
+    onmousedown={(e) => { if (e.button === 1 && it.t === "nav") e.preventDefault(); }}
+    onauxclick={(e) => {
+      if (e.button !== 1 || it.t !== "nav") return;
+      e.preventDefault();
+      pickItem(it, true);
+    }}
+    onmouseenter={() => { selectedIdx = flatIdx; }}
+  >
+    {#if it.t === "child"}
+      {@const c = it.c}
+      <span class="size-4 grid place-items-center shrink-0 text-[var(--text-faint)]">
+        {#if c.status !== undefined}
+          <StatusIcon status={c.status} size={14} />
+        {:else if c.priority !== undefined}
+          <PriorityIcon priority={c.priority} size={14} />
+        {:else if c.color}
+          <span class="size-2.5 rounded-full" style="background: {safeLabelColor(c.color)}"></span>
+        {:else if c.emoji !== undefined}
+          {#if c.emoji}<ProjectIcon value={c.emoji} size={15} />{:else}<Box size={14} />{/if}
+        {/if}
+      </span>
+      <span
+        class="flex-1 min-w-0 text-body text-[var(--text)] truncate
+               {c.status !== undefined || c.priority !== undefined ? 'capitalize' : ''}"
+      >
+        {@render marked(c.title)}
+      </span>
+      {#if c.hint}
+        <span class="shrink-0 max-w-[12rem] truncate text-caption text-[var(--text-faint)]">
+          {c.hint}
+        </span>
+      {/if}
+    {:else if it.t === "action"}
+      {@const a = it.a}
+      {@const Icon = ACTION_ICONS[a.id] ?? Zap}
+      <span class="size-4 grid place-items-center shrink-0 text-[var(--text-faint)]">
+        <Icon size={14} />
+      </span>
+      <span class="flex-1 min-w-0 text-body text-[var(--text)] truncate">
+        {@render marked(a.title)}
+      </span>
+      {#if a.hint}
+        <span class="shrink-0 max-w-[12rem] truncate text-caption text-[var(--text-faint)] capitalize">
+          {a.hint}
+        </span>
+      {/if}
+      {#if a.keys}
+        <span class="palette-legend shrink-0">
+          {#each a.keys as key}<kbd class="palette-key">{key}</kbd>{/each}
+        </span>
+      {/if}
+      {#if a.children}
+        <ChevronRight size={14} class="shrink-0 text-[var(--text-faint)]" />
+      {/if}
+    {:else}
+      {@const r = it.r}
+      <!-- Kind icon (project/module emoji wins when set) -->
+      <span class="size-4 grid place-items-center shrink-0 text-[var(--text-faint)]">
+        {#if r.emoji}
+          <ProjectIcon value={r.emoji} size={15} />
+        {:else if r.kind === "issue" && r.status}
+          <StatusIcon status={r.status} size={14} />
+        {:else if r.kind === "issue"}
+          <CircleDot size={14} />
+        {:else if r.kind === "page"}
+          <FileText size={14} />
+        {:else if r.kind === "plan"}
+          <ListChecks size={14} />
+        {:else if r.kind === "module"}
+          <Layers size={14} />
+        {:else if r.kind === "folder"}
+          <FolderClosed size={14} />
+        {:else}
+          <Box size={14} />
+        {/if}
+      </span>
+      {#if r.identifier && r.kind !== "project"}
+        <span class="shrink-0 min-w-[4.5rem] font-mono text-caption text-[var(--text-faint)]">
+          {r.identifier}
+        </span>
+      {/if}
+      <span
+        class="min-w-0 truncate text-body text-[var(--text)]
+               {r.snippet ? 'shrink max-sm:flex-1' : 'flex-1'}"
+      >
+        {@render marked(r.title)}
+      </span>
+      {#if r.snippet}
+        <!-- Phones are too narrow for both; the title wins. -->
+        <span class="hidden sm:block flex-1 min-w-0 truncate text-caption text-[var(--text-faint)]">
+          {#each snippetSegments(r.snippet) as segment}
+            {#if segment.highlighted}
+              <span class="font-medium text-[var(--text-muted)]">{segment.text}</span>
+            {:else}
+              {segment.text}
+            {/if}
+          {/each}
+        </span>
+      {/if}
+      {#if r.kind === "project" && r.identifier}
+        <span class="shrink-0 font-mono text-caption text-[var(--text-faint)]">{r.identifier}</span>
+      {:else if r.project}
+        <span class="hidden sm:block shrink-0 max-w-[9rem] truncate text-caption text-[var(--text-faint)]">
+          {r.project}
+        </span>
+      {/if}
+      {#if r.priority && r.priority !== "none"}
+        <span class="shrink-0 grid place-items-center" title="{r.priority} priority">
+          <PriorityIcon priority={r.priority} size={13} />
+        </span>
+      {/if}
+    {/if}
+  </button>
+{/snippet}
+
+{#snippet marked(title: string)}
+  {#each titleSegments(title) as seg}{#if seg.hit}<mark class="palette-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}
+{/snippet}
+
+{#snippet previewPane()}
+  <aside
+    data-palette-preview
+    aria-label="Preview"
+    class="w-[300px] shrink-0 border-l border-[var(--border)] px-5 py-4
+           overflow-y-auto sm:max-h-[420px] flex flex-col gap-3"
+  >
+    {#if preview}
+      {@const r = preview.r}
+      {@const d = preview.detail}
+      <div class="flex items-center gap-2 text-caption text-[var(--text-faint)]">
+        {#if r.kind === "project" && r.emoji}
+          <ProjectIcon value={r.emoji} size={14} />
+        {/if}
+        <span class="font-mono">{r.identifier ?? KIND_NOUN[r.kind]}</span>
+        {#if r.identifier}<span>· {KIND_NOUN[r.kind]}</span>{/if}
+      </div>
+      <h2 class="font-display text-heading font-semibold leading-snug text-[var(--text)] break-words line-clamp-4">
+        {r.title}
+      </h2>
+      {#if d?.status || d?.priority || r.status}
+        <div class="flex flex-wrap gap-1.5">
+          {#if d?.status ?? r.status}
+            {@const st = d?.status ?? r.status ?? ""}
+            <span class="palette-pill"><StatusIcon status={st} size={13} />{capitalize(st)}</span>
+          {/if}
+          {#if (d?.priority ?? r.priority) && (d?.priority ?? r.priority) !== "none"}
+            {@const pr = d?.priority ?? r.priority ?? ""}
+            <span class="palette-pill"><PriorityIcon priority={pr} size={13} />{capitalize(pr)}</span>
+          {/if}
+        </div>
+      {/if}
+      <dl class="grid grid-cols-[5rem_1fr] gap-x-3 gap-y-1.5 text-body-sm">
+        {#if preview.projectName}
+          <dt class="text-[var(--text-faint)]">Project</dt>
+          <dd class="text-[var(--text)] truncate">{preview.projectName}</dd>
+        {/if}
+        {#if r.kind === "issue" && d}
+          <dt class="text-[var(--text-faint)]">For</dt>
+          <dd class="text-[var(--text)] truncate">{assigneeText(d)}</dd>
+        {/if}
+        {#if d?.labels && d.labels.length > 0}
+          <dt class="text-[var(--text-faint)]">Labels</dt>
+          <dd class="text-[var(--text)] truncate">{d.labels.join(", ")}</dd>
+        {/if}
+      </dl>
+      {#if d?.text || preview.description}
+        <p class="text-body-sm leading-relaxed text-[var(--text-muted)] line-clamp-6 break-words">
+          {d?.text || preview.description}
+        </p>
+      {:else if preview.pending}
+        <p class="text-body-sm text-[var(--text-faint)]">Loading…</p>
+      {/if}
+    {:else if selectedItem?.t === "action"}
+      {@const a = selectedItem.a}
+      <div class="text-caption text-[var(--text-faint)]">Action</div>
+      <h2 class="font-display text-heading font-semibold leading-snug text-[var(--text)]">
+        {a.title}
+      </h2>
+      {#if a.hint}
+        <p class="text-body-sm text-[var(--text-muted)] capitalize">{a.hint}</p>
+      {/if}
+      <p class="text-body-sm text-[var(--text-faint)]">
+        {a.children ? "Opens a list to choose from." : a.prompt ? "Asks for a value." : "Runs right away."}
+      </p>
+    {/if}
+  </aside>
+{/snippet}

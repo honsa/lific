@@ -9,6 +9,7 @@ mod backup;
 mod checklist;
 mod cli;
 mod config;
+mod conventions;
 mod db;
 mod dump;
 mod error;
@@ -19,6 +20,7 @@ mod issue_refs;
 mod links;
 mod mcp;
 mod oauth;
+mod page_meta;
 mod preview;
 mod project_archive;
 mod ratelimit;
@@ -27,9 +29,11 @@ mod repo_identity;
 mod resolve_caller;
 mod retention;
 mod server;
+mod stale_active;
 mod storage;
 #[cfg(test)]
 mod test_env;
+mod webhooks;
 
 #[cfg(test)]
 #[global_allocator]
@@ -592,7 +596,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Command::Service { action } => {
-            return cmd_service(&cfg, resolved_config_path.as_deref(), cli.json, &action);
+            return cmd_service(&cfg, resolved_config_path.as_deref(), cli.json, &action).await;
         }
 
         Command::Dump { out } => {
@@ -818,7 +822,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
                 // directory must be obvious here, not after the writes.
                 cli::ui::info(format!(
                     "Instance: {} {}",
-                    cli::ui::command(cli::connect::target_url(&args, &cfg)),
+                    cli::ui::command(cli::connect::target_url(&args, &cfg)?),
                     cli::ui::dim(format!(
                         "(keys minted in {})",
                         cli::connect::absolute_db_path(&cfg)
@@ -1007,25 +1011,27 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
             // does not multiply them.
             backup::start_scheduler(&cfg, pool.clone());
 
+            // LIF-541: a stdio session records its agent's reads like the
+            // HTTP server does, so it flushes them on the same schedule and
+            // once more when the session ends.
+            db::agent_reads::start_flush_task(pool.clone());
+            let flush_pool = pool.clone();
+            // LIF-526: the creates this session records keys for are its to
+            // expire; the server's retention sweep never runs here.
+            retention::start_op_key_expiry_task(pool.clone());
+
             let server =
                 mcp::LificMcp::for_stdio(pool, stdio_auth).with_bound_project(bound_project);
 
             info!("lific MCP server started (stdio)");
 
-            // Tolerate SEP-2575 stateless discovery: rmcp 1.x's serving loop
-            // answers only `ping` before `initialize`, and a modern client's
-            // `server/discover` probe makes it abort the session with no reply,
-            // so the client reads EOF mid-handshake instead of a JSON-RPC error
-            // it could fall back from. The guard transport answers unsupported
-            // pre-initialize requests with -32601 and only forwards once a real
-            // `initialize` arrives.
-            let (reader, writer) = rmcp::transport::io::stdio();
-            let transport = mcp::preinit::guard_stdio(reader, writer);
-            let handle = server.serve(transport).await?;
+            let handle = server.serve(rmcp::transport::io::stdio()).await?;
             if let Some(u) = &token_user {
                 info!(user = %u.username, "stdio session bound to agent");
             }
-            handle.waiting().await?;
+            let waited = handle.waiting().await;
+            db::agent_reads::flush_blocking(&flush_pool).await;
+            waited?;
         }
 
         // CRUD commands and Completion are handled before this match
@@ -1146,13 +1152,34 @@ fn local_url(cfg: &Config) -> String {
     format!("http://{}:{}", display_host(host), cfg.server.port)
 }
 
+/// `local_url` probes loopback when the server binds every interface, which
+/// reads as if the configured host were ignored. Say what it is bound to.
+fn bind_note(cfg: &Config) -> String {
+    match cfg.server.host.as_str() {
+        "0.0.0.0" | "::" | "[::]" => format!(
+            " {}",
+            cli::ui::dim(format!(
+                "(listening on {}:{}, every interface)",
+                display_host(&cfg.server.host),
+                cfg.server.port
+            ))
+        ),
+        _ => String::new(),
+    }
+}
+
 fn http_backend_url(cli_url: Option<&str>, public_url: Option<&str>, cfg: &Config) -> String {
     cli_url
         .or(public_url)
         .map_or_else(|| local_url(cfg), str::to_owned)
 }
-/// Poll `<base>/api/health` until it answers 200 or the deadline passes.
-async fn wait_healthy(base_url: &str, timeout: std::time::Duration) -> bool {
+/// Poll `<base>/api/health` until it answers 200, the deadline passes, or
+/// `gave_up` says waiting longer is pointless.
+async fn wait_healthy(
+    base_url: &str,
+    timeout: std::time::Duration,
+    gave_up: impl Fn() -> bool,
+) -> bool {
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
@@ -1168,9 +1195,48 @@ async fn wait_healthy(base_url: &str, timeout: std::time::Duration) -> bool {
         {
             return true;
         }
+        if gave_up() {
+            return false;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
     false
+}
+
+/// After the service manager accepted a start, confirm the server is actually
+/// up: it answers at `url` and the manager says the service is running. A
+/// manager accepting the start proves nothing, since the server can exit at
+/// once on a bad config. The error says why, with the service's last log
+/// lines when the platform can read them.
+async fn confirm_service_up(mgr: cli::service::Manager, url: &str) -> Result<(), String> {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+    let healthy = wait_healthy(url, WAIT, || cli::service::has_crashed(mgr)).await;
+    // A 200 alone can lie (another process may own the port while our unit
+    // crash-loops on AddrInUse), and silence alone is ambiguous. Cross-check
+    // the unit's own active state to say something precise.
+    let active =
+        !cli::service::has_crashed(mgr) && cli::service::status(mgr).is_ok_and(|s| s.active);
+    let reason = match (healthy, active) {
+        (true, true) => return Ok(()),
+        (true, false) => format!(
+            "something is answering at {url}, but it isn't the installed service; another \
+             server is likely already using the port"
+        ),
+        (false, false) => "the service failed to stay running (usually a config error or a \
+                           port already in use)"
+            .to_string(),
+        (false, true) => format!(
+            "the service is running but didn't answer at {url} within {}s",
+            WAIT.as_secs()
+        ),
+    };
+    Err(match cli::service::recent_log(mgr) {
+        Some(log) => format!(
+            "{reason}. Last log lines:\n{log}\nMore: {}",
+            cli::service::logs_hint(mgr)
+        ),
+        None => format!("{reason}. Check: {}", cli::service::logs_hint(mgr)),
+    })
 }
 
 /// `lific init`: everything needed to go from nothing to a running, reachable
@@ -1398,8 +1464,7 @@ async fn cmd_init(
     let mut cfg = load_config_for_init(&config_path, db_flag)?;
 
     // Create + migrate the database and seed instance settings now, while the
-    // instance has zero users — this is the moment the authz-enforced default
-    // is decided. The data dir may not exist yet under the OS-dirs layout
+    // instance has zero users. The data dir may not exist yet under the OS-dirs layout
     // (LIF-295: db lives in ~/.local/share/lific/, not beside the config).
     if let Some(parent) = cfg.database.path.parent()
         && !parent.as_os_str().is_empty()
@@ -1486,37 +1551,9 @@ async fn cmd_init(
                 let plan = cli::service::ServicePlan::for_config_file(&config_path)?;
                 match cli::service::install(mgr, &plan) {
                     Ok(report) => {
-                        healthy = wait_healthy(&url, std::time::Duration::from_secs(15)).await;
-                        // A 200 alone can lie (another process may own the
-                        // port while our unit crash-loops on AddrInUse), and
-                        // silence alone is ambiguous. Cross-check the unit's
-                        // own active state to say something precise.
-                        let active = cli::service::status(mgr).is_ok_and(|s| s.active);
-                        match (healthy, active) {
-                            (true, true) => {}
-                            (true, false) => {
-                                healthy = false;
-                                service_error = Some(format!(
-                                    "something is answering at {url}, but it isn't the \
-                                     installed service — another server is likely already \
-                                     using the port. Check: {}",
-                                    cli::service::logs_hint(mgr)
-                                ));
-                            }
-                            (false, false) => {
-                                service_error = Some(format!(
-                                    "the service failed to stay running — most often the \
-                                     port is already in use. Check: {}",
-                                    cli::service::logs_hint(mgr)
-                                ));
-                            }
-                            (false, true) => {
-                                service_error = Some(format!(
-                                    "the service is running but didn't answer at {url} \
-                                     within 15s. Check: {}",
-                                    cli::service::logs_hint(mgr)
-                                ));
-                            }
+                        match confirm_service_up(mgr, &url).await {
+                            Ok(()) => healthy = true,
+                            Err(e) => service_error = Some(e),
                         }
                         service_report = Some((mgr, report));
                     }
@@ -1645,7 +1682,7 @@ async fn cmd_init(
 }
 
 /// `lific service <action>`: manage the background service `init` installs.
-fn cmd_service(
+async fn cmd_service(
     cfg: &Config,
     resolved_config_path: Option<&std::path::Path>,
     json_flag: bool,
@@ -1688,12 +1725,21 @@ fn cmd_service(
             };
             let plan = cli::service::ServicePlan::for_config_file(config_path)?;
             let report = cli::service::install(mgr, &plan)?;
+            let url = local_url(cfg);
+            let started = confirm_service_up(mgr, &url).await;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                let mut out = serde_json::to_value(&report)?;
+                out["url"] = url.clone().into();
+                out["healthy"] = started.is_ok().into();
+                out["error"] = started.as_ref().err().cloned().into();
+                println!("{}", serde_json::to_string_pretty(&out)?);
+                if started.is_err() {
+                    std::process::exit(1);
+                }
             } else {
                 ui::intro("lific service install");
                 ui::step(format!(
-                    "Service installed and started — starts at login · remove with {} — {} {}",
+                    "Service installed — starts at login · remove with {} — {} {}",
                     ui::command("lific service uninstall"),
                     report.manager,
                     ui::dim(&report.definition)
@@ -1704,6 +1750,15 @@ fn cmd_service(
                          when you log out. Run it manually to fix that.",
                     );
                 }
+                if let Err(e) = started {
+                    ui::error(format!("The service is installed but not running: {e}"));
+                    std::process::exit(1);
+                }
+                ui::step(format!(
+                    "Lific is running at {}{}",
+                    ui::command(&url),
+                    bind_note(cfg)
+                ));
                 ui::outro(format!(
                     "Logs: {}",
                     ui::command(cli::service::logs_hint(mgr))
@@ -1769,13 +1824,36 @@ fn cmd_service(
         }
         ServiceAction::Restart => {
             cli::service::restart(mgr)?;
+            // Probe the instance the service runs, which need not be the
+            // config this command resolved from the current directory.
+            let installed = cli::service::installed_config()
+                .and_then(|path| Config::resolve(Some(&path)).ok())
+                .map(|resolved| resolved.config);
+            let service_cfg = installed.as_ref().unwrap_or(cfg);
+            let url = local_url(service_cfg);
+            let started = confirm_service_up(mgr, &url).await;
             if json {
-                println!("{}", serde_json::json!({ "restarted": true }));
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "restarted": true,
+                        "healthy": started.is_ok(),
+                        "url": url,
+                        "error": started.as_ref().err(),
+                    })
+                );
             } else {
-                ui::step(format!(
-                    "Service restarted — {}",
-                    ui::command(local_url(cfg))
-                ));
+                match &started {
+                    Ok(()) => ui::step(format!(
+                        "Service restarted and answering at {}{}",
+                        ui::command(&url),
+                        bind_note(service_cfg)
+                    )),
+                    Err(e) => ui::error(format!("The service restarted but is not running: {e}")),
+                }
+            }
+            if started.is_err() {
+                std::process::exit(1);
             }
         }
         // Dispatched before the manager is detected.

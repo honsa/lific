@@ -21,7 +21,7 @@
     type Issue,
   } from "../lib/api";
   import EditableMarkdown from "../lib/EditableMarkdown.svelte";
-  import ModeToggle from "../lib/ModeToggle.svelte";
+  import type { BodySaveResult } from "../lib/editor/bodySync";
   import DeleteMenu from "../lib/DeleteMenu.svelte";
   import IconPicker from "../lib/IconPicker.svelte";
   import Breadcrumbs from "../lib/Breadcrumbs.svelte";
@@ -34,6 +34,7 @@
   import Skeleton from "../lib/Skeleton.svelte";
   import { formatDate } from "../lib/format";
   import { peekState } from "../lib/issues/peek.svelte"; // LIF-248
+  import { idColumnWidth } from "../lib/issues/idColumn";
   import { contextMenuState } from "../lib/contextMenuState.svelte"; // LIF-248
   import { projectRole, loadProjectRole } from "../lib/projectRole.svelte"; // LIF-234
   import { toast } from "../lib/toast/toast.svelte"; // LIF-284
@@ -95,7 +96,6 @@
   // Editing
   let editingName = $state(false);
   let draftName = $state("");
-  let descriptionMode = $state<"read" | "edit">("read");
   let descriptionRef = $state<EditableMarkdown | null>(null);
 
   // Save indicator
@@ -123,7 +123,6 @@
     const id = moduleId;
     // Reset volatile state when navigating between modules.
     editingName = false;
-    descriptionMode = "read";
     statusOpen = false;
     lastSaved = null;
     loadModule(id);
@@ -191,11 +190,24 @@
 
   // ── Description (delegated to EditableMarkdown) ──────
 
-  async function saveDescription(next: string) {
-    if (!mod) return;
-    if (next !== mod.description) {
-      await saveField("description", next);
+  /** Modules carry no write sequence, so the last save wins. `moduleId` is
+   *  the module the editor was opened for. */
+  async function saveDescription(
+    next: string,
+    _expectedSeq: number | null,
+    moduleIdAtOpen: number | null,
+  ): Promise<BodySaveResult> {
+    const id = moduleIdAtOpen ?? mod?.id;
+    if (id == null) return { ok: false, error: "No module loaded" };
+    saving = true;
+    const res = await updateModule(id, { description: next });
+    saving = false;
+    if (!res.ok) return { ok: false, error: res.error };
+    if (mod?.id === id) {
+      mod = res.data;
+      lastSaved = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     }
+    return { ok: true, body: res.data.description, seq: null };
   }
 
   // ── Status ───────────────────────────────────────────
@@ -242,7 +254,6 @@
         return;
       }
     }
-    if (descriptionMode === "edit") return;
     e.preventDefault();
     descriptionRef?.focus();
   }
@@ -298,15 +309,6 @@
       </div>
 
       <div class="ml-auto flex items-center gap-1 sm:gap-2 shrink-0">
-        {#if editable && mod.description.trim()}
-          <ModeToggle
-            mode={descriptionMode}
-            size="compact"
-            disabled={saving}
-            onSelect={(next) => descriptionRef?.setMode(next)}
-          />
-        {/if}
-
         <span class="hidden sm:inline text-caption text-[var(--text-faint)] sm:min-w-[5rem] text-right">
           {#if saving}
             <span class="animate-pulse">Saving...</span>
@@ -357,13 +359,13 @@
 
 {#if loading}
   <!-- LIF-281: structural skeleton mirroring the loaded module layout — the
-       max-w-[1120px] wrapper, the main column (px-4 py-5 sm:px-8 sm:py-6) with
+       full-width flex wrapper, the main column (px-4 py-5 sm:px-8 sm:py-6) with
        its icon+name header, description block, and issues list, plus the
        docked sidebar at md+. Replaces a bare centered spinner so the frame
        holds steady when the module resolves. -->
   <div class="h-full flex flex-col">
     <div class="flex-1 overflow-y-auto">
-      <div class="max-w-[1120px] mx-auto flex gap-0 min-h-full">
+      <div class="flex gap-0 min-h-full">
         <!-- Main column -->
         <div class="flex-1 min-w-0 px-4 py-5 sm:px-8 sm:py-6">
           <!-- Icon (size-10 IconPicker box) + name (text-display line). -->
@@ -391,7 +393,7 @@
               {#each Array(5) as _, i (i)}
                 <div class="flex items-center gap-3 px-2 py-2">
                   <Skeleton variant="circle" class="size-3.5" />
-                  <Skeleton variant="bar" class="h-3 w-[60px] shrink-0" />
+                  <Skeleton variant="bar" class="h-3 w-[8ch] shrink-0 font-mono text-caption" />
                   <Skeleton variant="bar" class="h-3.5 flex-1 max-w-[360px]" />
                 </div>
               {/each}
@@ -439,7 +441,7 @@
 {:else if mod}
   <div class="h-full flex flex-col">
     <div class="flex-1 overflow-y-auto">
-      <div class="max-w-[1120px] mx-auto flex gap-0 min-h-full">
+      <div class="flex gap-0 min-h-full">
         <!-- Main column -->
         <div class="flex-1 min-w-0 px-4 py-5 sm:px-8 sm:py-6">
           <!-- Name + icon. The icon mirrors projects (LIF-124): same
@@ -515,19 +517,19 @@
 
           <!-- Description -->
           <section class="mb-10">
-            <EditableMarkdown
-              floatingToggle={false}
-              bind:this={descriptionRef}
-              bind:mode={descriptionMode}
-              value={mod.description}
-              {editable}
-              {saving}
-              placeholder="Describe this module... (markdown supported)"
-              emptyEditCta="Click to describe this module..."
-              emptyReadText="No description"
-              proseMinHeight="60px"
-              onSave={saveDescription}
-            />
+            {#key mod.id}
+              <EditableMarkdown
+                bind:this={descriptionRef}
+                value={mod.description}
+                docId={mod.id}
+                noun="The description"
+                {editable}
+                placeholder="Describe this module…  Type / for headings, lists and more."
+                emptyReadText="No description"
+                proseMinHeight="60px"
+                onSave={saveDescription}
+              />
+            {/key}
           </section>
 
           <!-- Issues section -->
@@ -576,6 +578,7 @@
                 {/if}
               </div>
             {:else}
+              {@const idWidth = idColumnWidth(issues.map((i) => i.identifier))}
               <div class="flex flex-col -mx-2">
                 {#each [...issues].sort((a, b) => {
                   // Group by lifecycle status (backlog → todo → active → done → cancelled),
@@ -593,7 +596,7 @@
                     onclick={() => navigate(`/${projectIdentifier}/issues/${issue.identifier}`)}
                   >
                     <StatusIcon status={issue.status} size={14} />
-                    <span class="text-caption font-mono text-[var(--text-faint)] shrink-0 tabular-nums w-[60px]">
+                    <span class="text-caption font-mono text-[var(--text-faint)] shrink-0 tabular-nums whitespace-nowrap" style:width={idWidth}>
                       {issue.identifier}
                     </span>
                     <span class="text-body text-[var(--text)] truncate flex-1">

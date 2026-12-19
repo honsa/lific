@@ -13,10 +13,9 @@
 //!   into an entity in the same request, are gated separately by
 //!   [`authorize_link`] — that part *is* a mutation of someone else's issue,
 //!   page or comment.
-//! - **Download** requires `Viewer` on the owning project when
-//!   `authz_enforced` is on. An unlinked attachment (not yet referenced
-//!   anywhere) is readable only by its uploader / an admin — there's no
-//!   project to gate on yet.
+//! - **Download** requires `Viewer` on the owning project. An unlinked
+//!   attachment (not yet referenced anywhere) is readable only by its
+//!   uploader or an admin, since there's no project to gate on yet.
 //! - **Delete** requires the uploader, or `Maintainer` on any owning project,
 //!   or an admin.
 
@@ -208,60 +207,86 @@ pub(super) async fn upload_attachment(
         )));
     }
 
-    let size = bytes.len() as i64;
-    let sha = AttachmentStore::hash_bytes(&bytes);
-    let dimensions = if storage::is_raster_mime(&mime) {
-        storage::image_dimensions(&bytes)
-    } else {
-        None
-    };
-    let thumbnail = if dimensions.is_some() {
-        match storage::generate_thumbnail(&bytes) {
-            Ok(thumb) => thumb,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to generate attachment thumbnail");
-                None
-            }
+    let (attachment, event) = store_upload(
+        &db,
+        &store,
+        &identity,
+        &NewAttachment {
+            filename: &filename,
+            mime: &mime,
+            bytes: &bytes,
+            uploader: user.id,
+            alt_text: None,
+            link,
+        },
+    )?;
+    if let Some(event) = event {
+        realtime.send(event);
+    }
+    Ok((StatusCode::OK, axum::Json(UploadResponse::from(attachment))).into_response())
+}
+
+impl From<Attachment> for UploadResponse {
+    fn from(attachment: Attachment) -> Self {
+        Self {
+            id: attachment.id,
+            url: format!("/api/attachments/{}", attachment.id),
+            filename: attachment.filename,
+            mime: attachment.mime,
+            size: attachment.size_bytes,
+            width: attachment.width,
+            height: attachment.height,
+            alt_text: attachment.alt_text,
+            has_thumbnail: attachment.has_thumbnail,
         }
-    } else {
-        None
-    };
+    }
+}
+
+/// A validated upload, ready to store: the MIME is already sniffed and
+/// allowed, and the link target already passed its pre-flight check.
+pub(crate) struct NewAttachment<'a> {
+    pub(crate) filename: &'a str,
+    pub(crate) mime: &'a str,
+    pub(crate) bytes: &'a [u8],
+    pub(crate) uploader: i64,
+    pub(crate) alt_text: Option<&'a str>,
+    pub(crate) link: Option<(AttachmentEntity, i64)>,
+}
+
+/// Store an upload's bytes and derivations, insert its row and link it, all
+/// or nothing. The link is authorized again inside the transaction. Returns
+/// the event to broadcast when a linked entity changed.
+pub(crate) fn store_upload(
+    db: &DbPool,
+    store: &AttachmentStore,
+    identity: &Option<crate::resolve_caller::ResolvedIdentity>,
+    upload: &NewAttachment<'_>,
+) -> Result<(Attachment, Option<RealtimeEvent>), LificError> {
+    let prepared = PreparedUpload::new(upload.bytes, upload.mime);
     // Serialize the blob write with metadata insertion and orphan cleanup.
     // Otherwise GC can delete a newly written blob in the gap before its row
     // is inserted.
-    // Non-blocking: a REST handler must not park a Tokio worker for the
-    // length of a dump. Busy means "retry", not "failed".
-    let (attachment, event) = store
+    // Non-blocking: a handler must not park a Tokio worker for the length of
+    // a dump. Busy means "retry", not "failed".
+    store
         .try_with_lock(|store| {
-            // Same definition of "already there" the writer uses, so a path that
-            // is present but not a usable regular file fails here rather than
-            // being read as "this upload created it" during cleanup.
-            let blob_existed = store.blob_exists(&sha)?;
-            let thumb_existed = match thumbnail.as_ref() {
-                Some(_) => store.thumb_exists(&sha)?,
-                None => false,
-            };
+            let probe = prepared.probe(store)?;
             let result = db.transaction(|conn| {
-                let mut att =
-                    q::create_attachment(conn, &sha, &filename, &mime, size, Some(user.id))?;
-                store.write_unlocked(&bytes)?;
-                if let Some(thumb) = thumbnail.as_deref()
-                    && let Err(e) = store.write_thumb(&sha, thumb)
-                {
-                    tracing::warn!(error = %e, "failed to cache attachment thumbnail");
+                let att = q::create_attachment(
+                    conn,
+                    &prepared.sha,
+                    upload.filename,
+                    upload.mime,
+                    prepared.size,
+                    Some(upload.uploader),
+                )?;
+                let mut att = prepared.store(conn, store, att, upload.bytes)?;
+                if let Some(alt_text) = upload.alt_text {
+                    att = q::update_alt_text(conn, att.id, Some(alt_text))?;
                 }
-                if let Some((w, h)) = dimensions {
-                    q::set_dimensions(conn, att.id, i64::from(w), i64::from(h))?;
-                    att = q::get_attachment(conn, att.id)?;
-                }
-                if q::is_extractable(&mime, size)
-                    && let Ok(text) = std::str::from_utf8(&bytes)
-                {
-                    q::set_extracted_text(conn, att.id, text)?;
-                }
-                let event = match link {
+                let event = match upload.link {
                     Some((entity, eid)) => {
-                        authorize_link_conn(conn, &identity, entity, eid)?;
+                        authorize_link_conn(conn, identity, entity, eid)?;
                         q::link_attachment(conn, att.id, entity, eid)?;
                         linked_entity_event(conn, entity, eid)?
                     }
@@ -270,34 +295,148 @@ pub(super) async fn upload_attachment(
                 Ok((att, event))
             });
             if result.is_err() {
-                discard_failed_upload(
-                    &db,
-                    store,
-                    &sha,
-                    blob_existed,
-                    thumb_existed,
-                    thumbnail.is_some(),
-                );
+                prepared.discard(db, store, probe);
             }
             result
         })?
-        .ok_or_else(AttachmentStore::busy_error)?;
-    if let Some(event) = event {
-        realtime.send(event);
+        .ok_or_else(AttachmentStore::busy_error)
+}
+
+/// The Markdown that embeds attachment `id`: an image embed for images, a
+/// link otherwise, with `label` escaped for link text.
+pub(crate) fn attachment_markdown(label: &str, mime: &str, id: i64) -> String {
+    let embed = if mime.starts_with("image/") { "!" } else { "" };
+    let mut text = String::with_capacity(label.len());
+    for c in label.chars() {
+        match c {
+            '[' | ']' | '\\' => {
+                text.push('\\');
+                text.push(c);
+            }
+            '\n' | '\r' => text.push(' '),
+            c => text.push(c),
+        }
+    }
+    format!("{embed}[{text}](/api/attachments/{id})")
+}
+
+/// The type a filename vouches for, for the formats with no signature of
+/// their own. Everything else is decided by the bytes.
+pub(crate) fn declared_mime_for_filename(filename: &str) -> Option<&'static str> {
+    let extension = filename.rsplit_once('.')?.1.to_ascii_lowercase();
+    match extension.as_str() {
+        "svg" => Some("image/svg+xml"),
+        "txt" | "log" | "md" | "csv" | "json" => Some("text/plain"),
+        // Legacy HWP shares the OLE signature with other formats, so the
+        // name has to vouch for it, exactly as the REST upload requires.
+        "hwp" => Some("application/x-hwp"),
+        _ => None,
+    }
+}
+
+/// Everything an upload derives from its bytes, computed once before the store
+/// lock and applied inside the upload transaction. Every upload path (REST,
+/// MCP) goes through this, so an image uploaded by an agent gets the same
+/// dimensions, thumbnail and extracted text as one uploaded in the browser.
+pub(crate) struct PreparedUpload {
+    pub(crate) sha: String,
+    pub(crate) size: i64,
+    mime: String,
+    dimensions: Option<(u32, u32)>,
+    thumbnail: Option<Vec<u8>>,
+}
+
+/// What was already on disk before an upload wrote anything, so a failed
+/// upload removes only what it created.
+#[derive(Clone, Copy)]
+pub(crate) struct UploadProbe {
+    blob_existed: bool,
+    thumb_existed: bool,
+}
+
+impl PreparedUpload {
+    /// Hash the bytes and, for a raster image, decode its dimensions and
+    /// build its thumbnail. Decoding is the slow part, so it runs before the
+    /// store lock is taken.
+    pub(crate) fn new(bytes: &[u8], mime: &str) -> Self {
+        let dimensions = if storage::is_raster_mime(mime) {
+            storage::image_dimensions(bytes)
+        } else {
+            None
+        };
+        let thumbnail = if dimensions.is_some() {
+            match storage::generate_thumbnail(bytes) {
+                Ok(thumb) => thumb,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to generate attachment thumbnail");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Self {
+            sha: AttachmentStore::hash_bytes(bytes),
+            size: bytes.len() as i64,
+            mime: mime.to_owned(),
+            dimensions,
+            thumbnail,
+        }
     }
 
-    let resp = UploadResponse {
-        id: attachment.id,
-        url: format!("/api/attachments/{}", attachment.id),
-        filename: attachment.filename,
-        mime: attachment.mime,
-        size: attachment.size_bytes,
-        width: attachment.width,
-        height: attachment.height,
-        alt_text: attachment.alt_text,
-        has_thumbnail: attachment.has_thumbnail,
-    };
-    Ok((StatusCode::OK, axum::Json(resp)).into_response())
+    /// Under the store lock: record what exists before this upload writes.
+    /// Same definition of "already there" the writer uses, so a path that is
+    /// present but not a usable regular file fails here rather than being
+    /// read as "this upload created it" during cleanup.
+    pub(crate) fn probe(&self, store: &AttachmentStore) -> Result<UploadProbe, LificError> {
+        Ok(UploadProbe {
+            blob_existed: store.blob_exists(&self.sha)?,
+            thumb_existed: match self.thumbnail {
+                Some(_) => store.thumb_exists(&self.sha)?,
+                None => false,
+            },
+        })
+    }
+
+    /// Inside the upload transaction, after the row is inserted: write the
+    /// bytes, cache the thumbnail, and record dimensions and extracted text.
+    /// Returns the row as stored.
+    pub(crate) fn store(
+        &self,
+        conn: &rusqlite::Connection,
+        store: &AttachmentStore,
+        mut attachment: Attachment,
+        bytes: &[u8],
+    ) -> Result<Attachment, LificError> {
+        store.write_unlocked(bytes)?;
+        if let Some(thumb) = self.thumbnail.as_deref()
+            && let Err(e) = store.write_thumb(&self.sha, thumb)
+        {
+            tracing::warn!(error = %e, "failed to cache attachment thumbnail");
+        }
+        if let Some((w, h)) = self.dimensions {
+            q::set_dimensions(conn, attachment.id, i64::from(w), i64::from(h))?;
+            attachment = q::get_attachment(conn, attachment.id)?;
+        }
+        if q::is_extractable(&self.mime, self.size)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            q::set_extracted_text(conn, attachment.id, text)?;
+        }
+        Ok(attachment)
+    }
+
+    /// After a rolled-back upload transaction, still under the store lock.
+    pub(crate) fn discard(&self, db: &DbPool, store: &AttachmentStore, probe: UploadProbe) {
+        discard_failed_upload(
+            db,
+            store,
+            &self.sha,
+            probe.blob_existed,
+            probe.thumb_existed,
+            self.thumbnail.is_some(),
+        );
+    }
 }
 
 /// Undo the on-disk side effects of an upload whose transaction rolled back.
@@ -365,10 +504,7 @@ pub(super) async fn list_entity_attachments(
     // The entity's owning project gates the read (Viewer). Workspace-level
     // pages (no project) fall back to workspace-admin.
     let project_id = resolve_entity_project(&db, entity, query.entity_id)?;
-    match project_id {
-        Some(pid) => authz::require_role(&db, &identity, pid, Role::Viewer)?,
-        None => authz::require_workspace_admin(&db, &identity)?,
-    }
+    authz::require_read_or_workspace(&db, &identity, project_id)?;
 
     let items = with_read(&db, |conn| {
         q::list_for_entity(conn, entity, query.entity_id)
@@ -429,7 +565,7 @@ pub(super) async fn list_project_attachments(
     Path(project_id): Path<i64>,
     Query(query): Query<ProjectAttachmentQuery>,
 ) -> Result<axum::Json<ProjectAttachmentPage>, LificError> {
-    authz::require_role(&db, &identity, project_id, Role::Viewer)?;
+    authz::require_read(&db, &identity, project_id)?;
     with_read(&db, |conn| {
         q::list_project_attachments(conn, project_id, &query)
     })
@@ -480,15 +616,24 @@ pub(super) async fn download_attachment(
     State(db): State<DbPool>,
     Extension(identity): Extension<Option<crate::resolve_caller::ResolvedIdentity>>,
     Extension(store): Extension<AttachmentStore>,
+    anonymous: Option<Extension<Arc<super::AnonymousReads>>>,
     headers: axum::http::HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<Response, LificError> {
     let attachment = with_read(&db, |conn| q::get_attachment(conn, id))?;
 
-    // Authorize: the caller must be able to view SOME project this attachment
-    // is linked into (Viewer), or be the uploader / an admin for a still-
-    // unlinked attachment.
+    // Authorize: the caller must be able to read SOME project this attachment
+    // is linked into, or be the uploader / an admin for a still-unlinked
+    // attachment.
     authorize_read(&db, &identity, &attachment)?;
+
+    // LIF-583: an anonymous reader gets a bounded stream rather than the whole
+    // file in memory, under the anonymous download budget.
+    if identity.is_none()
+        && let Some(Extension(reads)) = anonymous
+    {
+        return super::anonymous::download(&reads, &store, &attachment);
+    }
 
     let bytes = store.read(&attachment.sha256)?;
     let total = bytes.len() as u64;
@@ -658,6 +803,7 @@ pub(super) async fn attachment_thumbnail(
     State(db): State<DbPool>,
     Extension(identity): Extension<Option<crate::resolve_caller::ResolvedIdentity>>,
     Extension(store): Extension<AttachmentStore>,
+    anonymous: Option<Extension<Arc<super::AnonymousReads>>>,
     Path(id): Path<i64>,
 ) -> Result<Response, LificError> {
     let attachment = with_read(&db, |conn| q::get_attachment(conn, id))?;
@@ -669,9 +815,35 @@ pub(super) async fn attachment_thumbnail(
         ));
     }
 
-    let thumb = match store.read_thumb(&attachment.sha256)? {
-        Some(bytes) => bytes,
-        None => {
+    let anonymous = anonymous
+        .filter(|_| identity.is_none())
+        .map(|Extension(reads)| reads);
+    let thumb = match (store.read_thumb(&attachment.sha256)?, anonymous) {
+        (Some(bytes), _) => bytes,
+        // LIF-583: an anonymous reader may have one generated only within the
+        // anonymous size ceiling and derivation budget, off the runtime.
+        (None, Some(reads)) => {
+            let permit = super::anonymous::derivation_permit(&reads, &attachment)?;
+            let store = store.clone();
+            let sha256 = attachment.sha256.clone();
+            super::anonymous::run_derivation(permit, move || {
+                let source = store.read(&sha256)?;
+                let bytes = match storage::generate_thumbnail(&source) {
+                    Ok(Some(bytes)) => bytes,
+                    Ok(None) | Err(_) => {
+                        return Err(LificError::NotFound(
+                            "no thumbnail for this attachment".into(),
+                        ));
+                    }
+                };
+                if let Err(e) = store.write_thumb(&sha256, &bytes) {
+                    tracing::warn!(error = %e, "failed to cache attachment thumbnail");
+                }
+                Ok(bytes)
+            })
+            .await?
+        }
+        (None, None) => {
             let source = store.read(&attachment.sha256)?;
             match storage::generate_thumbnail(&source) {
                 Ok(Some(bytes)) => {
@@ -731,6 +903,22 @@ pub(super) struct UpdateAttachmentBody {
 /// this; the cap exists so the column cannot be used as free-form storage.
 const MAX_ALT_TEXT: usize = 1000;
 
+/// The one representation of alt text every write path stores: trimmed, the
+/// empty string folded onto `None`, and at most [`MAX_ALT_TEXT`] characters.
+pub(crate) fn normalize_alt_text(alt_text: Option<String>) -> Result<Option<String>, LificError> {
+    let normalized = alt_text
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(text) = normalized.as_deref()
+        && text.chars().count() > MAX_ALT_TEXT
+    {
+        return Err(LificError::BadRequest(format!(
+            "alt_text too long: max {MAX_ALT_TEXT} characters"
+        )));
+    }
+    Ok(normalized)
+}
+
 /// `PATCH /api/attachments/{id}`: set or clear the accessibility description.
 ///
 /// Gated exactly like `DELETE`: the uploader, an admin, or a Maintainer on a
@@ -753,19 +941,7 @@ pub(super) async fn update_attachment(
         return Ok(axum::Json(attachment));
     };
 
-    // Normalize so there is one representation of "no alt text": trim, and
-    // fold the empty string onto NULL.
-    let normalized = alt_text
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if let Some(text) = normalized.as_deref()
-        && text.chars().count() > MAX_ALT_TEXT
-    {
-        return Err(LificError::BadRequest(format!(
-            "alt_text too long: max {MAX_ALT_TEXT} characters"
-        )));
-    }
-
+    let normalized = normalize_alt_text(alt_text)?;
     let updated = with_write(&db, |conn| {
         q::update_alt_text(conn, id, normalized.as_deref())
     })?;
@@ -902,10 +1078,7 @@ fn visible_links(
         let Ok(project_id) = resolve_entity_project(db, entity, entity_id) else {
             continue;
         };
-        let visible = match project_id {
-            Some(pid) => authz::require_role(db, identity, pid, Role::Viewer).is_ok(),
-            None => authz::require_workspace_admin(db, identity).is_ok(),
-        };
+        let visible = authz::require_read_or_workspace(db, identity, project_id).is_ok();
         if !visible {
             continue;
         }
@@ -992,10 +1165,24 @@ pub(super) async fn attachment_preview(
     State(db): State<DbPool>,
     Extension(identity): Extension<Option<crate::resolve_caller::ResolvedIdentity>>,
     Extension(store): Extension<AttachmentStore>,
+    anonymous: Option<Extension<Arc<super::AnonymousReads>>>,
     Path(id): Path<i64>,
 ) -> Result<axum::Json<crate::preview::Preview>, LificError> {
     let attachment = with_read(&db, |conn| q::get_attachment(conn, id))?;
     authorize_read(&db, &identity, &attachment)?;
+
+    if identity.is_none()
+        && let Some(Extension(reads)) = anonymous
+    {
+        let permit = super::anonymous::derivation_permit(&reads, &attachment)?;
+        let sha256 = attachment.sha256.clone();
+        let preview = super::anonymous::run_derivation(permit, move || {
+            let bytes = store.read(&sha256)?;
+            crate::preview::preview_bytes(&bytes)
+        })
+        .await?;
+        return Ok(axum::Json(preview));
+    }
 
     let bytes = store.read(&attachment.sha256)?;
     Ok(axum::Json(crate::preview::preview_bytes(&bytes)?))
@@ -1166,9 +1353,7 @@ pub(crate) fn authorize_link_conn(
 }
 
 /// Read gate: Viewer on any owning project, or uploader/admin for an unlinked
-/// attachment. When enforcement is off, `require_role(.., Viewer)` is an
-/// unconditional allow (legacy mode), so this reduces to today's open read
-/// behavior — matching every other GET while the flag is off.
+/// attachment.
 pub(crate) fn authorize_read(
     db: &DbPool,
     identity: &Option<crate::resolve_caller::ResolvedIdentity>,
@@ -1177,9 +1362,7 @@ pub(crate) fn authorize_read(
     let project_ids = with_read(db, |conn| owning_project_ids(conn, attachment.id))?;
 
     if project_ids.is_empty() {
-        // Unlinked: only the uploader or an admin can read it. (When
-        // enforcement is off we still restrict unlinked reads to the uploader
-        // to avoid an enumeration hole on freshly-uploaded blobs.)
+        // Unlinked: only the uploader or an admin can read it.
         match identity.as_ref().map(|i| &i.user) {
             Some(u) if u.is_admin => Ok(()),
             Some(u) if Some(u.id) == attachment.uploader_id => Ok(()),
@@ -1188,10 +1371,11 @@ pub(crate) fn authorize_read(
             )),
         }
     } else {
-        // Viewer on ANY linked project is enough to read.
+        // Read access to ANY linked project is enough: Viewer, or the
+        // project being published.
         let mut last_err = None;
         for pid in project_ids {
-            match authz::require_role(db, identity, pid, Role::Viewer) {
+            match authz::require_read(db, identity, pid) {
                 Ok(()) => return Ok(()),
                 Err(e) => last_err = Some(e),
             }
@@ -3715,29 +3899,28 @@ mod cookie_fallback_tests {
         assert_eq!(resp.headers().get("content-type").unwrap(), "image/webp");
     }
 
-    // 1c) The two XHR-only derived routes stay header-only.
+    // 1c) The web app reads every route with the cookie, the XHR-only derived
+    //     routes included: it holds no bearer token to send instead.
     #[tokio::test]
-    async fn cookie_authed_links_and_preview_are_unauthorized() {
+    async fn cookie_authed_links_route_is_readable() {
         let db = crate::db::open_memory().unwrap();
         let app = real_middleware_app(db.clone());
         let (_uid, session) = user_with_session(&db, "derivuser");
         let att_id = upload_png(&app, &session).await;
 
-        for suffix in ["links", "preview"] {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("GET")
-                        .uri(format!("/api/attachments/{att_id}/{suffix}"))
-                        .header("cookie", format!("lific_token={session}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{suffix}");
-        }
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/attachments/{att_id}/links"))
+                    .header("cookie", format!("lific_token={session}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     // 2) Garbage cookie value → 401.
@@ -3791,33 +3974,58 @@ mod cookie_fallback_tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    // 4) Cookie-authed DELETE → 401 (method not GET; mutations stay header-only).
+    async fn cookie_delete(
+        app: &axum::Router,
+        att_id: i64,
+        session: &str,
+        origin: Option<&str>,
+    ) -> StatusCode {
+        let mut builder = Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/attachments/{att_id}"))
+            .header("host", "example.com")
+            .header("x-forwarded-proto", "https")
+            .header("cookie", format!("lific_token={session}"));
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        app.clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    // 4) A cookie-authed DELETE is a write: it needs an Origin naming this
+    //    server, so a page on another site cannot ride the cookie.
     #[tokio::test]
-    async fn cookie_authed_delete_is_unauthorized() {
+    async fn cookie_authed_delete_needs_this_servers_origin() {
         let db = crate::db::open_memory().unwrap();
         let app = real_middleware_app(db.clone());
         let (_uid, session) = user_with_session(&db, "deleteuser");
         let att_id = upload_png(&app, &session).await;
 
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/attachments/{att_id}"))
-                    .header("cookie", format!("lific_token={session}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            cookie_delete(&app, att_id, &session, None).await,
+            StatusCode::FORBIDDEN,
+            "no Origin"
+        );
+        assert_eq!(
+            cookie_delete(&app, att_id, &session, Some("https://evil.example")).await,
+            StatusCode::FORBIDDEN,
+            "foreign Origin"
+        );
+        assert!(
+            cookie_delete(&app, att_id, &session, Some("https://example.com"))
+                .await
+                .is_success(),
+            "this server's own page may delete"
+        );
     }
 
-    // 5) Cookie-authed GET on the list route → 401 (path is not the download
-    //    route; the list endpoint stays header-only).
+    // 5) The list route reads with the cookie like every other route.
     #[tokio::test]
-    async fn cookie_authed_list_route_is_unauthorized() {
+    async fn cookie_authed_list_route_is_readable() {
         let db = crate::db::open_memory().unwrap();
         let app = real_middleware_app(db.clone());
         let (_uid, session) = user_with_session(&db, "listuser");
@@ -3834,12 +4042,12 @@ mod cookie_fallback_tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    // 6) Cookie-authed GET on an unrelated route → 401.
+    // 6) An unrelated read authenticates with the cookie too.
     #[tokio::test]
-    async fn cookie_authed_unrelated_route_is_unauthorized() {
+    async fn cookie_authed_unrelated_route_is_readable() {
         let db = crate::db::open_memory().unwrap();
         let app = real_middleware_app(db.clone());
         let (_uid, session) = user_with_session(&db, "otheruser");
@@ -3856,6 +4064,6 @@ mod cookie_fallback_tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

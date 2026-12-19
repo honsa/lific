@@ -17,6 +17,8 @@ export interface PaletteActionChild {
   priority?: string;
   /** Render a label color dot. */
   color?: string;
+  /** Render a project icon (emoji or `lucide:Name`; "" for the default). */
+  emoji?: string | null;
   run: () => void;
 }
 
@@ -26,6 +28,8 @@ export interface PaletteAction {
   title: string;
   /** Current value shown faintly (e.g. "active"). */
   hint?: string;
+  /** Keycaps for the shortcut that does the same thing (e.g. ["↵"]). */
+  keys?: string[];
   run?: () => void;
   children?: () => PaletteActionChild[];
   prompt?: {

@@ -21,6 +21,9 @@
     type AttachmentEntity,
   } from "./api";
   import { fuzzyMatch } from "./fuzzy";
+  import { ownedName } from "./agentName";
+  import SignInButton from "./SignInButton.svelte";
+  import { isSignedOut } from "./signedOut";
   import { MENTION_RE } from "./mentions";
   import { MessageSquare, CornerDownLeft, MoreHorizontal } from "lucide-svelte";
   import { fly } from "svelte/transition";
@@ -47,6 +50,8 @@
     comments,
     editable = true,
     onSubmit,
+    decisionsOnly = false,
+    onFilterDecisions,
     currentUser = null,
     onUpdate,
     onDelete,
@@ -75,7 +80,9 @@
   }: {
     comments: Comment[];
     editable?: boolean;
-    onSubmit: (content: string) => Promise<Comment | null>;
+    onSubmit: (content: string, kind?: "comment" | "decision") => Promise<Comment | null>;
+    decisionsOnly?: boolean;
+    onFilterDecisions?: (enabled: boolean) => void;
     currentUser?: { id: number } | null;
     onUpdate?: (id: number, content: string) => Promise<Comment | null>;
     onDelete?: (id: number) => Promise<boolean>;
@@ -92,6 +99,7 @@
   let showOlderControl = $derived(hasOlder && onLoadOlder !== undefined);
 
   let draft = $state("");
+  let draftKind = $state<"comment" | "decision">("comment");
   let submitting = $state(false);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let editingId = $state<number | null>(null);
@@ -180,7 +188,8 @@
 
   $effect(() => {
     const pid = projectId;
-    if (pid == null) {
+    // LIF-583: the member list is not for signed-out readers.
+    if (pid == null || isSignedOut()) {
       candidates = [];
       return;
     }
@@ -324,10 +333,11 @@
   async function submit() {
     if (!canSend) return;
     submitting = true;
-    const created = await onSubmit(draft.trim());
+    const created = await onSubmit(draft.trim(), draftKind);
     submitting = false;
     if (created) {
       draft = "";
+      draftKind = "comment";
       // The draft the alt-text chips point into is gone, so the offer goes
       // with it rather than lingering over an empty composer.
       attach.destroy();
@@ -515,6 +525,12 @@
 <section class="cmt">
   <header class="cmt__head">
     <h2 class="cmt__title">Comments</h2>
+    {#if onFilterDecisions}
+      <label class="cmt__filter">
+        <input type="checkbox" checked={decisionsOnly} onchange={(event) => onFilterDecisions?.(event.currentTarget.checked)} />
+        Decisions only
+      </label>
+    {/if}
     {#if comments.length > 0}
       <span
         class="cmt__count"
@@ -548,9 +564,11 @@
           <div class="cmt__body">
             <div class="cmt__meta">
               <a href="#comment-{comment.id}" class="cmt__anchor">#{comment.id}</a>
-              <span class="cmt__author">{author}</span>
+              <span class="cmt__author">{ownedName(author, comment.author_owner_username)}</span>
               {#if comment.kind === "verification"}
                 <span class="cmt__kind" title="Evidence recorded when this issue was closed">Verification</span>
+              {:else if comment.kind === "decision"}
+                <span class="cmt__kind" title="Decision recorded in this comment">Decision</span>
               {/if}
               <span class="cmt__time"><TimeAgo date={comment.created_at} /></span>
               {#if commentWasEdited(comment)}
@@ -619,9 +637,9 @@
     <div class="cmt__empty">
       <span class="cmt__empty-icon"><MessageSquare size={16} /></span>
       <div>
-        <p class="cmt__empty-title">No comments yet</p>
+        <p class="cmt__empty-title">{decisionsOnly ? "No decisions to show" : "No comments yet"}</p>
         {#if editable}
-          <p class="cmt__empty-sub">Start the conversation below.</p>
+          <p class="cmt__empty-sub">{decisionsOnly ? "Record a decision below, or turn off the filter to read the discussion." : "Start the conversation below."}</p>
         {/if}
       </div>
     </div>
@@ -676,6 +694,12 @@
         </div>
       </AttachComposer>
     </div>
+  {:else if isSignedOut()}
+    <!-- LIF-583: where the composer would be for a signed-out reader. -->
+    <div class="cmt__signin">
+      <span>Sign in to join the conversation.</span>
+      <SignInButton label="Sign in to comment" />
+    </div>
   {/if}
 </section>
 
@@ -689,6 +713,10 @@
         onFiles={(files, source) => attach.enqueue(files, source)}
       />
       <span class="cmt__hint">Markdown · drag, paste or attach files</span>
+      <label class="cmt__filter">
+        <input type="checkbox" checked={draftKind === "decision"} onchange={(event) => draftKind = event.currentTarget.checked ? "decision" : "comment"} />
+        Record as decision
+      </label>
     </div>
     <div class="cmt__actions">
       <span class="cmt__kbd" aria-hidden="true">
@@ -749,7 +777,16 @@
     display: flex;
     align-items: center;
     gap: 0.625rem;
+    flex-wrap: wrap;
     margin-bottom: 1.5rem;
+  }
+  .cmt__filter {
+    display: inline-flex;
+    white-space: nowrap;
+    align-items: center;
+    gap: 0.375rem;
+    color: var(--text-muted);
+    font-size: 0.75rem;
   }
   .cmt__title {
     font-family: var(--font-display);
@@ -793,10 +830,15 @@
       border-color 0.15s var(--ease-out-expo),
       color 0.15s var(--ease-out-expo);
   }
-  .cmt__older-button:hover:not(:disabled),
   .cmt__older-button:focus-visible:not(:disabled) {
     border-color: var(--accent);
     color: var(--text);
+  }
+  @media (hover: hover) {
+    .cmt__older-button:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: var(--text);
+    }
   }
   .cmt__older-button:disabled {
     opacity: 0.6;
@@ -865,9 +907,11 @@
     color: var(--text-faint);
     text-decoration: none;
   }
-  .cmt__anchor:hover {
-    color: var(--text-muted);
-    text-decoration: underline;
+  @media (hover: hover) {
+    .cmt__anchor:hover {
+      color: var(--text-muted);
+      text-decoration: underline;
+    }
   }
   .cmt__author {
     font-size: 0.875rem;
@@ -901,7 +945,10 @@
     border: 0; border-radius: 0.375rem; background: transparent;
     color: var(--text-muted);
   }
-  .cmt__menu-button:hover, .cmt__menu-button:focus-visible { background: var(--bg-subtle); color: var(--text); outline: none; }
+  .cmt__menu-button:focus-visible { background: var(--bg-subtle); color: var(--text); outline: none; }
+  @media (hover: hover) {
+    .cmt__menu-button:hover { background: var(--bg-subtle); color: var(--text); outline: none; }
+  }
   .cmt__menu {
     position: absolute; z-index: 30; right: 0; top: calc(100% + 0.25rem);
     min-width: 8rem; padding: 0.25rem; border: 1px solid var(--border);
@@ -912,7 +959,9 @@
     padding: 0.375rem 0.5rem; font-size: 0.75rem;
   }
   .cmt__menu > button { display: block; width: 100%; text-align: left; }
-  .cmt__menu > button:hover:not(:disabled) { background: var(--bg-subtle); }
+  @media (hover: hover) {
+    .cmt__menu > button:hover:not(:disabled) { background: var(--bg-subtle); }
+  }
   .cmt__menu p { margin: 0; padding: 0.375rem 0.5rem; font-size: 0.75rem; color: var(--text-muted); }
   .cmt__menu-confirm { display: flex; justify-content: flex-end; gap: 0.25rem; }
   .cmt__menu-confirm .cmt__delete { color: var(--error); }
@@ -974,6 +1023,18 @@
     border-top-right-radius: 0.75rem;
     overflow: visible;
   }
+  .cmt__signin {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.75rem 0.875rem;
+    border: 1px dashed var(--border);
+    border-radius: 0.75rem;
+    color: var(--text-muted);
+    font-size: 0.875rem;
+  }
   .cmt__composer:focus-within {
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-subtle);
@@ -1008,9 +1069,10 @@
 
   .cmt__toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 0.75rem;
+    gap: 0.5rem 0.75rem;
     padding: 0.5rem 0.625rem 0.5rem 1rem;
     border-top: 1px solid var(--border);
   }
@@ -1022,6 +1084,7 @@
     display: flex;
     align-items: center;
     gap: 0.625rem;
+    margin-left: auto;
   }
   .cmt__kbd {
     display: inline-flex;
@@ -1044,6 +1107,14 @@
     line-height: 1;
   }
 
+  /* Dragging, pasting and the keyboard shortcut are not for a phone. */
+  @media (max-width: 767px), (pointer: coarse) {
+    .cmt__hint,
+    .cmt__kbd {
+      display: none;
+    }
+  }
+
   .cmt__send {
     display: inline-flex;
     align-items: center;
@@ -1058,8 +1129,10 @@
       background 0.15s var(--ease-out-expo),
       opacity 0.15s var(--ease-out-expo);
   }
-  .cmt__send:hover:not(:disabled) {
-    background: var(--accent-hover);
+  @media (hover: hover) {
+    .cmt__send:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
   }
   .cmt__send:disabled {
     opacity: 0.4;
@@ -1069,7 +1142,9 @@
     border: 0; border-radius: 0.5rem; padding: 0.4375rem 0.625rem;
     background: transparent; color: var(--text-muted); font-size: 0.8125rem; font-weight: 500;
   }
-  .cmt__cancel:hover:not(:disabled) { color: var(--text); background: var(--bg-subtle); }
+  @media (hover: hover) {
+    .cmt__cancel:hover:not(:disabled) { color: var(--text); background: var(--bg-subtle); }
+  }
 
   /* ── @mention popover (LIF-263) ─────────────────────── */
   /* Command-Palette vocabulary: a floating surface card with a soft

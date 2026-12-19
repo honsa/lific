@@ -45,6 +45,8 @@ The server URL is `--url` or `LIFIC_URL`, then `server.public_url` from the conf
 
 Changes made over HTTP are attributed to the user the credential belongs to, and that user's project permissions apply. That is why `comment add --user` only works with the local backend.
 
+`issue create`, `page create` and `comment add` send an [`Idempotency-Key`](/docs/rest-api#retrying-a-create-with-idempotency-key) and, when the connection drops or times out before the reply arrives, send the request once more with the same key, but only when the server's `/api/instance` lists the `idempotency-key` capability (asked once per run). If the first attempt had been written, the server returns it instead of creating a second one. An older server would write it twice, so there the lost connection is reported instead. An error reply from the server is reported, not resent.
+
 Credentials are only sent to a non-loopback host over HTTPS. A credentials file that is malformed or unsafe stops the lookup rather than being treated as empty.
 
 Both backends print the same output. Issues, projects, pages, plans, modules and comments carry a `web_url` in JSON, and human-readable output turns their identifiers into Markdown links. Over HTTP the link uses the server URL. Locally it uses `server.public_url`, and without one there is no address to link to, so local output has no links.
@@ -102,7 +104,7 @@ lific start [--port <PORT>] [--host <HOST>] [--init-if-missing]
 
 ### service
 
-Manages the background service that `lific init` installs: a systemd user unit on Linux, or a LaunchAgent on macOS. Other platforms have no supported service manager.
+Manages the background service that `lific init` installs: a systemd user unit on Linux, a LaunchAgent on macOS, or a per-user startup entry with Lific's own supervisor on Windows ([Windows](/docs/windows#the-background-service) explains it). Where none of these is available, such as Linux without a systemd user session, the command says what that platform needs.
 
 ```shell
 lific service install
@@ -119,6 +121,8 @@ lific service restart
 | `status` | Reports whether the service is installed and running. Exits nonzero when it is missing or stopped. |
 | `stop` | Stops the service but keeps it installed, so it starts again after a reboot. |
 | `restart` | Restarts the service, or starts it if it was stopped. |
+
+`install` and `restart` wait up to 15 seconds for the server to answer before they report success. If it does not come up, for example because the configuration makes it refuse to start, they exit nonzero and say why; on Linux they print the service's last journal lines, which usually name the cause.
 
 ### completion
 
@@ -151,7 +155,7 @@ Without a terminal, `connect` defaults to the remote transport, and you must nam
 | `--oauth` | Writes a remote entry with no key and lets the tool sign in with OAuth. Creates no bot or key. Tools that cannot do OAuth are skipped with a note. Cannot be combined with `--stdio` or `--key`. |
 | `--url <URL>` | The remote MCP address. Defaults to `server.public_url` plus `/mcp`, or `http://127.0.0.1:<port>/mcp`. |
 | `--key <API_KEY>` | Writes this key for every selected tool instead of creating new ones. |
-| `--user <USERNAME>` | The person who owns the new bots. The bots get that person's project access when membership is enforced. |
+| `--user <USERNAME>` | The person who owns the new bots. The bots get that person's project access. |
 | `--yes` | Skips confirmation prompts. |
 | `--dry-run` | Shows what would be written and creates nothing. |
 | `--skip-agents` | Leaves `./AGENTS.md` alone. Otherwise `connect` adds or updates a Lific section in it. |
@@ -175,6 +179,8 @@ Plain `lific mcp` opens the local database. The session acts as the user whose k
 | `--instances <FILE>` | Forwards to several servers named in a TOML file, each with its own credential. Cannot be combined with `--remote` or a typed `--url`; an exported `LIFIC_URL` is ignored. See [Multiple instances](/docs/mcp/multi-instance). |
 
 When the working directory is a checkout [bound to a project](/docs/repository-bindings), local and remote sessions use that project whenever a tool call leaves `project` out.
+
+With `--remote`, a create the server lists with an `op_key` parameter gets a key when the agent sent none, and is forwarded once more with that key when the connection drops or times out. See [Retrying a create](/docs/mcp/tools#retrying-a-create-with-op_key).
 
 ### agents-md
 
@@ -236,7 +242,7 @@ A key with no user acts as the operator and is not limited by project membership
 
 ### member
 
-Controls which projects a user can see and change when project membership is enforced, which it is by default on instances created with Lific 2.1 or later. A new user sees no projects until you add them. [Projects](/docs/concepts/projects#members-and-roles) explains the roles.
+Controls which projects a user can see and change. A new user sees no private projects until you add them; [published projects](/docs/public-projects) are readable by everyone, but changing them still needs a role. [Projects](/docs/concepts/projects#members-and-roles) explains the roles.
 
 ```shell
 lific member list --project <PROJECT>
@@ -258,7 +264,7 @@ Shows and changes instance-wide settings. These live in the database, not in `li
 
 ```shell
 lific instance info
-lific instance set [--name <NAME>] [--signups <BOOLEAN>] [--signup-domains <DOMAINS>] [--session-days <DAYS>] [--login-message <MESSAGE>] [--auto-login <BOOLEAN>] [--authz-enforced <BOOLEAN>]
+lific instance set [--name <NAME>] [--signups <BOOLEAN>] [--signup-domains <DOMAINS>] [--session-days <DAYS>] [--login-message <MESSAGE>] [--auto-login <BOOLEAN>] [--stale-active-days <DAYS>] [--stale-active-reset-days <DAYS>]
 ```
 
 `info` prints the settings, the configured server details and user counts. `set` changes only the settings you pass.
@@ -271,7 +277,8 @@ lific instance set [--name <NAME>] [--signups <BOOLEAN>] [--signup-domains <DOMA
 | `--session-days <DAYS>` | How long a browser sign-in lasts, from 1 to 365 days. |
 | `--login-message <MESSAGE>` | A short message on the sign-in screen, up to 280 characters. An empty string clears it. |
 | `--auto-login <BOOLEAN>` | Signs the browser in as the administrator without a login screen. REST and MCP still need credentials. Turning it on is refused when the configuration makes the instance reachable from outside, by the same rule `lific start` applies. Turning it off always works. |
-| `--authz-enforced <BOOLEAN>` | Enforces project membership on every REST and MCP call, reads included. On by default for instances created with 2.1 or later; upgraded instances keep it off until you turn it on. |
+| `--stale-active-days <DAYS>` | How long an active issue may go untouched (no edit, comment, label change or [claim](/docs/concepts/issues#claims)) before the MCP briefing and `list_issues(stale=true)` report it as stale, from 1 to 365 days. Default 3. Not in the web UI yet. |
+| `--stale-active-reset-days <DAYS>` | How long an active issue may go untouched, claims included, before `lific start` moves it back to `todo`, from 0 to 365 days. Default 14; `0` turns it off. The server checks once a day and leaves a comment from `Lific` on each issue it moves; the change is audited as `system`. Not in the web UI yet. |
 
 ### login and logout
 
@@ -301,7 +308,7 @@ These commands work with either [backend](#local-and-http-backends). Identifiers
 ```shell
 lific project list
 lific project get <IDENTIFIER>
-lific project create --name <NAME> --identifier <IDENTIFIER> [--description <TEXT>]
+lific project create --name <NAME> --identifier <IDENTIFIER> [--description <TEXT>] [--conventions <TEMPLATE>]
 lific project update <IDENTIFIER> [--name <NAME>] [--description <TEXT>]
 ```
 
@@ -310,6 +317,7 @@ lific project update <IDENTIFIER> [--name <NAME>] [--description <TEXT>]
 | `-n, --name <NAME>` | The project's display name. |
 | `-i, --identifier <IDENTIFIER>` | One to five uppercase letters or digits, starting with a letter. It prefixes every issue number, so `APP` gives `APP-1`. `DOC` is reserved. |
 | `-d, --description <TEXT>` | The project description. Empty by default. |
+| `--conventions <TEMPLATE>` | `create` only. The template the project's [conventions page](/docs/concepts/pages#conventions-page) starts from: `empty` (default), `ai_managed`, `human_managed` or `human_owned`. |
 
 ### issue
 
@@ -334,7 +342,7 @@ lific issue unlink <SOURCE> <TARGET>
 | `-m, --module <MODULE>` | A module name. With `list`, filters by module. |
 | `-l, --label <LABEL>` | For `list`: shows only issues with this label. |
 | `-l, --labels <LABELS>` | For `create` and `update`: comma-separated label names. On `update` the list replaces all of the issue's labels. |
-| `-w, --workable` | For `list`: shows only open issues whose blockers are all `done`. |
+| `-w, --workable` | For `list`: shows only open issues whose blockers are all `done`, with no [wait](/docs/concepts/issues#waiting-on-a-person-or-a-date) holding them and no live [claim](/docs/concepts/issues#claims) by another worker. |
 | `--assign <WHO>` | For `create` and `update`: who must do it, comma-separated. `human` for any person, or usernames; `me` is you. On `update` it replaces the assignment. See [Assignment](/docs/concepts/issues#assignment). |
 | `--unassign` | For `update`: clears the assignment so any agent may take the issue. |
 | `--assignee <WHO>` | For `list`: `none` (free for agents), `human` (a person must do it), `me`, or a username. |
@@ -347,8 +355,10 @@ Filters combine, so `--status todo --label bug` shows issues that match both.
 
 ```shell
 lific comment list <IDENTIFIER> [--limit <LIMIT>] [--offset <OFFSET>] [--order desc|asc]
-lific comment add <IDENTIFIER> --content <MARKDOWN> [--user <USERNAME>]
+lific comment add <IDENTIFIER> --content <MARKDOWN> [--user <USERNAME>] [--kind comment|decision]
 ```
+
+When recording a decision over HTTP, the CLI checks the kind returned by the server. An older server that stores an ordinary comment instead produces an error naming the already-created comment. Upgrade the server before trying again; retrying blindly would duplicate the comment.
 
 `list` shows one page of an issue's comments, newest first, and never the whole thread at once. When more comments exist past the page, the last line says which offset to ask for next:
 
@@ -555,7 +565,7 @@ The CLI allows larger archives than a browser upload does. [Limits](/docs/limits
 
 ### doctor
 
-Checks that the instance works: the configuration, the database, backups, the local server, OAuth discovery and a real MCP round trip. When `server.public_url` is set, it checks OAuth discovery there too. Each check reports pass, warn or fail, and the command exits nonzero when anything fails, so scripts and CI can rely on it. Checks that need a running server are skipped, not failed, when nothing is listening.
+Checks that the instance works: the configuration, the database, backups, the background service, the local server, OAuth discovery and a real MCP round trip. When `server.public_url` is set, it checks OAuth discovery there too. Each check reports pass, warn or fail, and the command exits nonzero when anything fails, so scripts and CI can rely on it. Checks that need a running server are skipped, not failed, when nothing is listening.
 
 ```shell
 lific doctor [--key <API_KEY>] [--repair]
@@ -565,5 +575,14 @@ lific doctor [--key <API_KEY>] [--repair]
 | --- | --- |
 | `--key <API_KEY>` | Uses this key for an authorized MCP check. Also read from `LIFIC_API_KEY`. Without a key, `doctor` still checks that authentication is enforced and discovery is advertised. |
 | `--repair` | Applies pending database migrations while checking. Needs a readable configuration or an explicit `--db`. |
+
+Without `--config`, `doctor` uses the usual [file discovery](/docs/configuration#file-discovery). When that finds no file, it diagnoses the configuration the running server was started with, then the one the installed service names, and says where it came from. It warns when the running server or the service points at a different file than the one it used, and fails when either names a file that no longer exists. No service installed for your account is not a warning, because a system unit, a container or another supervisor may run the server.
+
+Two checks look for what older versions left behind:
+
+- `removed_setting` warns while `mcp_path_token` or `mcp_path_user` is still in `[server]`. Both are ignored; remove them.
+- `client_config` fails when a supported AI client's global or current-project configuration still points at a removed `/mcp/<token>` URL, and warns for a file it cannot read or parse. It names the file without printing the credential. [Connect agents](/docs/connect#server-url) explains which entries count.
+
+On an instance upgraded from one that ran with project permissions switched off, the `project_access` check warns while anyone who lost access to a project in the [3.0 upgrade](/docs/upgrading#v30) still has no role in it, names them, and passes once every one is resolved. The text report names the first ten; with `--json`, the check's `entries` array lists every one. The check also runs on a database named with `--db` when the configuration could not be read.
 
 Without `--repair`, `doctor` does not change the database: it runs no migrations and writes no data, although SQLite may still touch its WAL and SHM files. If the configuration cannot be read, `doctor` reports that and skips the checks that depend on it rather than running them against defaults. Pass `--db <PATH>` to inspect a particular database anyway.

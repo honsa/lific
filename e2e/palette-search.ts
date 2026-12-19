@@ -30,19 +30,18 @@ const BODY_ONLY_TOKEN = "zarquontoken";
  *  page. */
 const MIXED_TOKEN = "mixedtoken";
 
-const PLACEHOLDER = /^Jump or act/;
+const PLACEHOLDER = /^Search or jump to/;
 
 type Seeded = { projectId: number };
 
 async function seed(page: Page, base: string): Promise<Seeded> {
   return page.evaluate(
     async ({ warmupCount, token, mixed }) => {
-      const auth = localStorage.getItem("lific_token");
-      if (!auth) throw new Error("no lific_token in localStorage — not signed in");
+      if (!(await fetch("/api/auth/me")).ok) throw new Error("not signed in");
       const post = async (path: string, body: unknown) => {
         const res = await fetch(`/api${path}`, {
           method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${auth}` },
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
         const json = await res.json();
@@ -379,7 +378,11 @@ export async function checkPaletteSearch(context: BrowserContext, base: string) 
         await page.keyboard.press("Escape");
         await page.getByPlaceholder(PLACEHOLDER).waitFor({ state: "detached", timeout: 5_000 });
         await page.waitForTimeout(1_800); // the held response lands while closed
-        await openPalette(page);
+        const reopened = await openPalette(page);
+        // Reopening restores the last query, selected so typing replaces it.
+        // Clear it: the old response must not repaint the fresh list.
+        assert.equal(await reopened.inputValue(), BODY_ONLY_TOKEN, "reopen did not restore the query");
+        await page.keyboard.press("Backspace");
         await page.waitForTimeout(300);
         const visible = await rows(page);
         assert(

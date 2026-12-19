@@ -109,6 +109,9 @@ const UPDATED_AT: usize = 20;
 const BODY: usize = 21;
 /// `comments.kind` (migration 056). NULL on issue and page rows.
 const COMMENT_KIND: usize = 22;
+/// LIF-524: the page is its project's conventions page, and whether it is on.
+const CONVENTIONS: usize = 23;
+const CONVENTIONS_ENABLED: usize = 24;
 
 const ISSUE_COLUMNS: &str = "'issue' AS kind, i.seq AS seq, (i.deleted_at IS NOT NULL) AS deleted,
             i.id AS id, p.identifier AS project_identifier, i.sequence AS sequence,
@@ -118,7 +121,8 @@ const ISSUE_COLUMNS: &str = "'issue' AS kind, i.seq AS seq, (i.deleted_at IS NOT
             NULL AS folder_id, NULL AS pinned,
             NULL AS issue_id, NULL AS page_id, NULL AS user_id, NULL AS username,
             i.created_at AS created_at, i.updated_at AS updated_at,
-            i.description AS body, NULL AS comment_kind";
+            i.description AS body, NULL AS comment_kind,
+            NULL AS conventions, NULL AS conventions_enabled";
 
 const ISSUE_FROM: &str = "FROM issues i JOIN projects p ON p.id = i.project_id";
 
@@ -130,9 +134,11 @@ const PAGE_COLUMNS: &str = "'page', pg.seq, (pg.deleted_at IS NOT NULL),
             pg.folder_id, pg.pinned,
             NULL, NULL, NULL, NULL,
             pg.created_at, pg.updated_at,
-            pg.content, NULL";
+            pg.content, NULL,
+            cv.page_id IS NOT NULL, COALESCE(cv.enabled, 1)";
 
-const PAGE_FROM: &str = "FROM pages pg JOIN projects p ON p.id = pg.project_id";
+const PAGE_FROM: &str = "FROM pages pg JOIN projects p ON p.id = pg.project_id
+     LEFT JOIN project_conventions cv ON cv.page_id = pg.id";
 
 const COMMENT_COLUMNS: &str = "'comment', c.seq, (c.deleted_at IS NOT NULL),
             c.id, NULL, NULL,
@@ -142,7 +148,8 @@ const COMMENT_COLUMNS: &str = "'comment', c.seq, (c.deleted_at IS NOT NULL),
             NULL, NULL,
             c.issue_id, c.page_id, COALESCE(c.user_id, -1), COALESCE(c.imported_author, u.username),
             c.created_at, c.updated_at,
-            NULL, c.kind";
+            NULL, c.kind,
+            NULL, NULL";
 
 const COMMENT_FROM: &str = "FROM comments c LEFT JOIN users u ON u.id = c.user_id";
 
@@ -155,6 +162,24 @@ const COMMENT_PROJECT_SCOPE: &str = "COALESCE(
         (SELECT project_id FROM issues WHERE id = c.issue_id),
         (SELECT project_id FROM pages  WHERE id = c.page_id)
     ) = ?1";
+
+/// LIF-487: an issue that moved to another project left this one. Its row now
+/// answers to the other project, so this project's stream would never mention
+/// it again; the alias the move wrote stands in, as an issue tombstone at the
+/// seq the move drew for it. A replica of the old project drops the issue,
+/// exactly as if it had been deleted here.
+const DEPARTURE_COLUMNS: &str = "'issue', a.seq, 1,
+            a.issue_id, NULL, NULL,
+            NULL, NULL, NULL,
+            NULL, NULL,
+            NULL, NULL,
+            NULL, NULL,
+            NULL, NULL, NULL, NULL,
+            NULL, NULL,
+            NULL, NULL,
+            NULL, NULL";
+
+const DEPARTURE_FROM: &str = "FROM issue_aliases a";
 
 fn issue_change(row: &Row) -> rusqlite::Result<IssueChange> {
     let project_identifier: String = row.get(PROJECT_IDENTIFIER)?;
@@ -199,6 +224,8 @@ fn page_change(row: &Row) -> rusqlite::Result<PageChange> {
         updated_at: row.get(UPDATED_AT)?,
         preview: preview_of(&row.get::<_, Option<String>>(BODY)?.unwrap_or_default()),
         labels: Vec::new(),
+        conventions: row.get(CONVENTIONS)?,
+        conventions_enabled: row.get(CONVENTIONS_ENABLED)?,
     })
 }
 
@@ -319,6 +346,16 @@ pub fn list_changes(
     // never move a client backwards.
     let since = since.max(0);
     let limit = limit.max(1);
+    let database_id = database_id(conn)?;
+    if since > index_cursor(conn)? {
+        return Ok(ChangesPage {
+            database_id,
+            reset: true,
+            changes: Vec::new(),
+            cursor: 0,
+            has_more: false,
+        });
+    }
 
     let sql = format!(
         "SELECT * FROM (
@@ -330,6 +367,9 @@ pub fn list_changes(
              UNION ALL
              SELECT {COMMENT_COLUMNS} {COMMENT_FROM}
               WHERE c.seq > ?2 AND {COMMENT_PROJECT_SCOPE}
+             UNION ALL
+             SELECT {DEPARTURE_COLUMNS} {DEPARTURE_FROM}
+              WHERE a.project_id = ?1 AND a.seq > ?2
          )
          ORDER BY seq ASC
          LIMIT ?3"
@@ -383,6 +423,8 @@ pub fn list_changes(
 
     let cursor = changes.last().map_or(since, Change::seq);
     Ok(ChangesPage {
+        database_id,
+        reset: false,
         changes,
         cursor,
         has_more,
@@ -401,6 +443,37 @@ pub fn index_cursor(conn: &Connection) -> Result<i64, LificError> {
         .prepare_cached("SELECT value FROM sync_seq WHERE id = 1")?
         .query_row([], |row| row.get::<_, i64>(0))
         .unwrap_or(0))
+}
+
+pub fn database_id(conn: &Connection) -> Result<String, LificError> {
+    Ok(conn.query_row(
+        "SELECT value FROM database_identity WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// The highest seq among one project's own rows: its issues, pages and their
+/// comments. Never above [`index_cursor`] and never below any row of the
+/// project, so it is a valid resume point for that project's `/changes`.
+pub fn project_cursor(conn: &Connection, project_id: i64) -> Result<i64, LificError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT COALESCE(MAX(seq), 0) FROM (
+                 SELECT MAX(seq) AS seq FROM issues WHERE project_id = ?1
+                 UNION ALL
+                 SELECT MAX(seq) FROM pages WHERE project_id = ?1
+                 UNION ALL
+                 SELECT MAX(c.seq) FROM comments c
+                   JOIN issues i ON i.id = c.issue_id
+                  WHERE i.project_id = ?1
+                 UNION ALL
+                 SELECT MAX(c.seq) FROM comments c
+                   JOIN pages pg ON pg.id = c.page_id
+                  WHERE pg.project_id = ?1
+             )",
+        )?
+        .query_row(params![project_id], |row| row.get(0))?)
 }
 
 /// The live issues and pages of one project, in the same skinny shape
@@ -475,6 +548,26 @@ pub fn get_index(conn: &Connection, project_id: i64) -> Result<IndexSnapshot, Li
     let cursor = index_cursor(conn)?;
     let (issues, pages) = index_rows(conn, project_id)?;
     Ok(IndexSnapshot {
+        database_id: database_id(conn)?,
+        cursor,
+        issues,
+        pages,
+    })
+}
+
+/// [`get_index`] with [`project_cursor`] in place of the instance-wide
+/// counter. The cursor is a `MAX` over the very rows the lists read, so the
+/// caller must hold one read snapshot across both (a transaction), or a write
+/// between them could land below the cursor and outside the lists.
+pub fn get_project_index(conn: &Connection, project_id: i64) -> Result<IndexSnapshot, LificError> {
+    debug_assert!(
+        !conn.is_autocommit(),
+        "get_project_index needs a read snapshot so its cursor is exact"
+    );
+    let cursor = project_cursor(conn, project_id)?;
+    let (issues, pages) = index_rows(conn, project_id)?;
+    Ok(IndexSnapshot {
+        database_id: database_id(conn)?,
         cursor,
         issues,
         pages,
@@ -688,6 +781,48 @@ mod tests {
         assert!(page.changes.is_empty());
         assert_eq!(page.cursor, cursor, "cursor must never move backwards");
         assert!(!page.has_more);
+        assert!(!page.reset);
+    }
+
+    #[test]
+    fn a_cursor_ahead_of_a_restored_database_requires_a_new_snapshot() {
+        let (db, project, _) = seed();
+        new_issue(&db, project, "restored row");
+        let conn = db.read().unwrap();
+        let snapshot = get_index(&conn, project).unwrap();
+        let page = list_changes(&conn, project, snapshot.cursor + 20, 100).unwrap();
+        assert!(page.reset);
+        assert!(page.changes.is_empty());
+        assert!(!page.has_more);
+        assert_eq!(page.cursor, 0);
+        assert_eq!(page.database_id, snapshot.database_id);
+    }
+
+    #[test]
+    fn database_identity_is_unique_and_survives_migration_reapplication_and_backup() {
+        let (db, project, _) = seed();
+        let (other, _, _) = seed();
+        let conn = db.write().unwrap();
+        let identity = database_id(&conn).unwrap();
+        assert_eq!(identity.len(), 32);
+        assert_ne!(identity, database_id(&other.read().unwrap()).unwrap());
+        conn.execute_batch(include_str!(
+            "../../../migrations/077_database_identity.sql"
+        ))
+        .unwrap();
+        crate::db::migrate::run(&conn).unwrap();
+        assert_eq!(identity, database_id(&conn).unwrap());
+        assert_eq!(identity, get_index(&conn, project).unwrap().database_id);
+        assert_eq!(
+            identity,
+            list_changes(&conn, project, 0, 100).unwrap().database_id
+        );
+        let mut restored = Connection::open_in_memory().unwrap();
+        rusqlite::backup::Backup::new(&conn, &mut restored)
+            .unwrap()
+            .run_to_completion(100, std::time::Duration::from_millis(0), None)
+            .unwrap();
+        assert_eq!(identity, database_id(&restored).unwrap());
     }
 
     #[test]

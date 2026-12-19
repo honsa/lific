@@ -20,7 +20,7 @@ Searches issues, pages, comments and attachments in every project you can read. 
 
 Returns an array of `result_type`, `id`, `identifier`, `title`, `snippet` and `project_id`. For a comment on a page, `parent_page_id` holds the page's id.
 
-In `fts` mode every word must match. When nothing in the requested scope contains every word and the query has more than one word, the search runs again with any word allowed, ranked by relevance (or recency, with `sort=recent`), and each of those results carries `partial_match: true`. Ordinary results have no `partial_match` field. Paging walks the same partial list. `literal` mode never falls back.
+In `fts` mode every word must match. When nothing in the requested scope contains every word and the query has more than one word, the search runs again with any word allowed, ranked by relevance (or recency, with `sort=recent`), and each of those results carries `partial_match: true`. Ordinary results have no `partial_match` field. Paging walks the same partial list. `literal` mode never falls back. A project's [conventions page](/docs/concepts/pages#conventions-page), while it is turned on, ranks a little higher than other matches in `fts` mode sorted by relevance.
 
 Attachment matches cover file names and the text of small text files. Their relevance cannot be compared with the other results, so in `fts` mode they come after all issue, page and comment matches. An attachment result's `identifier` names an item you can read that uses it, and `title` is the file name.
 
@@ -39,11 +39,31 @@ Issues, pages and comments share one counter, `seq`, across the whole instance; 
 
 Rows from both endpoints are summaries. They leave out issue descriptions, page content and comment text; fetch the item itself when a detail view needs them. Issue and page rows do carry `preview`, the first non-empty line of the body cut to 200 characters (or `""` when there is none), which is enough for a list row.
 
+The web client saves these summary rows in IndexedDB after updates, coalescing
+writes over 250 ms. Each saved project contains its rows and cursor in one
+transaction, including the removal of deleted rows. On a return visit, the client
+renders the saved rows and catches up through `/changes` instead of downloading
+another `/index`. A closed tab can lose an unflushed cache update; the next visit
+simply catches up from the last committed cursor.
+
+Private caches are keyed by the account confirmed by `/api/auth/me`. Signed-out
+readers use a separate scope at the same project URLs. Signing out clears private
+caches; switching accounts removes the previous account's cache. Queued writes
+cannot restore cleared data. Invalid or incompatible
+cache records, and browsers without usable IndexedDB, fall back to `/index`.
+This is a warm-start cache, not offline editing: authentication, project
+resolution, detail views and writes still use the server.
+
+A confirmed anonymous `/api/auth/me` response removes every account's private
+snapshot while retaining signed-out caches. A successful project-list refresh
+also removes snapshots for projects no longer in the current audience's list.
+Queued writes cannot recreate those removed snapshots.
+
 ### GET `/api/projects/{id}/index`
 
 Every live issue and page in the project, and the cursor to continue from. **Viewer.**
 
-Returns `cursor`, `issues` and `pages`. Each row has the same fields as the matching `/changes` row below, `waits` included. Rows in the trash are left out, and comments are not included.
+Returns `database_id`, `cursor`, `issues` and `pages`. Each row has the same fields as the matching `/changes` row below, `waits` included. Rows in the trash are left out, and comments are not included.
 
 The cursor is read before the rows, so a write that lands during the request can appear both in the snapshot and in the next `/changes`. Apply changes as updates keyed by `id` and a duplicate does no harm.
 
@@ -53,18 +73,36 @@ What changed in the project above a cursor, oldest first. **Viewer.**
 
 Query: `since` (default 0) and `limit` (default 5,000, at most 50,000). `since=0` returns the whole history, which works, but `/index` is cheaper for a first load.
 
-Returns `changes`, `cursor` and `has_more`. `cursor` is the highest `seq` in `changes`, or your `since` when nothing changed, so it never moves backwards. When `has_more` is true, call again with `since` set to the returned cursor.
+Returns `database_id`, `reset`, `changes`, `cursor` and `has_more`. Normally `reset`
+is false and `cursor` is the highest `seq` in `changes`, or your `since` when
+nothing changed. When `has_more` is true, call again with `since` set to the
+returned cursor.
+
+If `since` exceeds the database's current sync counter, the server returns HTTP
+200 with `reset: true`, `changes: []`, `cursor: 0` and `has_more: false`. Discard
+the cached rows and cursor and fetch `/index`; do not merge the replacement
+snapshot into the old rows. This handles a backup restored behind a cached
+cursor.
+
+Both endpoints, for signed-in and anonymous readers, return the same opaque
+`database_id`. Save it with the rows and cursor. A different ID means this origin
+now serves another database: discard the replica and fetch `/index`, even if the
+new database has already advanced past your cursor. The ID is generated once by
+migration 077 and lives in the database file. Backups retain it; project archive
+imports and `lific doctor --repair` do not replace it.
 
 Every change has `kind` (`issue`, `page` or `comment`), `seq`, `deleted` and `id`. A change with `deleted: true` carries nothing else: remove your copy. Otherwise it also has:
 
-- **issue:** `identifier`, `title`, `status`, `priority`, `module_id`, `sort_order`, `start_date`, `target_date`, `created_at`, `updated_at`, `preview`, `labels`, and `waits` when the issue has any (see [waits](/docs/rest-api/work#waits))
-- **page:** `identifier`, `title`, `status`, `folder_id`, `pinned`, `created_at`, `updated_at`, `preview`, `labels`
-- **comment:** `issue_id`, `page_id`, `user_id`, `username`, `created_at`, `updated_at`, `comment_kind` (`comment` or `verification`; not `kind`, which already names the change type)
+- **issue:** `identifier`, `title`, `status`, `priority`, `module_id`, `sort_order`, `start_date`, `target_date`, `created_at`, `updated_at`, `preview`, `labels`, `waits` when the issue has any (see [waits](/docs/rest-api/work#waits)), `needs_human`, and `assignees` when the issue names people (see [`GET /api/issues`](/docs/rest-api/work#get-apiissues))
+- **page:** `identifier`, `title`, `status`, `folder_id`, `pinned`, `conventions`, `conventions_enabled`, `created_at`, `updated_at`, `preview`, `labels`
+- **comment:** `issue_id`, `page_id`, `user_id`, `username`, `created_at`, `updated_at`, `comment_kind` (`comment`, `decision`, or `verification`; not `kind`, which already names the change type)
 
 A comment belongs to the project of the issue or page it is on.
 
 ```json
 {
+  "database_id": "984e3b28e3fe438b979834ae4792cd36",
+  "reset": false,
   "changes": [
     {
       "kind": "issue",
@@ -82,7 +120,8 @@ A comment belongs to the project of the issue or page it is on.
       "created_at": "2026-08-20 09:14:02",
       "updated_at": "2026-08-27 11:02:55",
       "preview": "Load once, then pull changes by cursor.",
-      "labels": ["sync"]
+      "labels": ["sync"],
+      "needs_human": false
     },
     { "kind": "page", "seq": 42, "deleted": true, "id": 4 }
   ],
@@ -95,11 +134,13 @@ A comment belongs to the project of the issue or page it is on.
 
 ### GET `/api/events/ws`
 
-A WebSocket that tells a signed-in client when something it can see has changed. Events say **what** changed, not the new content: refetch the affected view, or call `/changes`.
+A WebSocket that tells a client when something it can see has changed. Events say **what** changed, not the new content: refetch the affected view, or call `/changes`.
 
-**Authentication is the `lific_token` session cookie, and nothing else.** A bearer header, API key or OAuth token is not accepted here. A browser sends the cookie automatically after signing in; another client can send a `Cookie: lific_token=<session token>` header on the upgrade request. A request carrying an `Origin` header must come from the server's own origin or one listed in `cors_origins`. A missing or invalid session, or a refused origin, is `403`.
+**Authentication is the `lific_token` session cookie, and nothing else.** A bearer header, API key or OAuth token is not accepted here. A browser sends the cookie automatically after signing in; another client can send a `Cookie: lific_token=<session token>` header on the upgrade request. A request carrying an `Origin` header must come from the server's own origin or one listed in `cors_origins`; any other origin is `403`.
 
-Each user may hold 16 sockets and the instance 1,024; one more is refused with `429` before the upgrade. The server checks the session again about once a minute and closes the socket when it is no longer valid. A password change, signing out everywhere or deactivation closes it at once.
+A request with no session cookie, or with one whose session has expired or been revoked, connects as a signed-out reader and receives events for [published projects](/docs/rest-api/public) only. It counts against the limits for requests with no credential. On an instance with `[auth] required = false`, such a request is refused with `403` instead.
+
+Each user may hold 16 sockets and the instance 1,024, and signed-out readers share 64; one more is refused with `429` before the upgrade. The server checks the session again about once a minute and closes the socket when it is no longer valid. A password change, signing out everywhere or deactivation closes it at once.
 
 Events are JSON objects with a `type`:
 
@@ -110,7 +151,7 @@ Events are JSON objects with a `type`:
 | `project.created`, `project.updated`, `project.deleted` | `project_id`, sometimes `seq` | `project.updated` also covers pages, plans, comments, modules, labels, folders and attachments in the project. |
 | `projects.reordered` | none | Your sidebar order changed, from another tab or device. |
 | `project_groups.changed` | none | Your sidebar groups changed. |
-| `resync.required` | none | Refetch everything you show, for example after an administrator changed `authz_enforced`. |
+| `resync.required` | none | Refetch everything you show, for example after the connection fell too far behind to be sent every event. |
 | `sync_required` | `project_id` | The answer to a `resume` that can no longer be replayed. Backfill from `/changes`. |
 | `activity.baseline` | `day_count` | The answer to `activity.baseline.request`. |
 
@@ -131,3 +172,74 @@ Anything else closes the socket: another text message, a binary frame, a frame o
 The server sends a ping every 30 seconds. Browsers and WebSocket libraries answer pings on their own, so a client that only listens stays connected with no code of its own. A socket that answers nothing for 120 seconds is closed. Sending `heartbeat` also counts as an answer.
 
 These events cover writes made through the running server, over REST, MCP or the web UI. Local CLI commands and local stdio MCP write the database file directly and do not produce events; clients pick those changes up on their next refetch or `/changes` call.
+
+## Webhooks
+
+Lific can send a signed JSON `POST` to your service when a project changes. The server reads the audit log every two seconds, so it also sees edits made by a local CLI or stdio MCP client. It skips workspace pages and history copied from project archives. A new receiver starts with the next change.
+
+### Settings and tests
+
+Use a browser session. Instance settings require an administrator; project settings require a lead or administrator. Saving or testing either requires a [recent sign-in](/docs/web-ui#when-lific-asks-for-your-password-again).
+
+| Method | Instance | Project |
+| --- | --- | --- |
+| Read settings and the last 25 deliveries | `GET /api/instance/webhook` | `GET /api/projects/{id}/webhook` |
+| Replace settings | `PUT /api/instance/webhook` | `PUT /api/projects/{id}/webhook` |
+| Queue a test | `POST /api/instance/webhook/test` | `POST /api/projects/{id}/webhook/test` |
+
+Example `PUT` body for a receiver that picks up new issues and status changes:
+
+```json
+{
+  "mode": "custom",
+  "url": "https://hooks.example.org/triage",
+  "secret": "<replace with a random signing secret>",
+  "events": ["issue.created", "issue.updated"]
+}
+```
+
+The instance starts `off`. Projects start in `inherit`. Each event goes to at most one receiver.
+
+- `custom`: the instance needs a URL. A project can omit `url` to use the instance URL and key together. Omitting `events` selects every event on the instance, or inherits the instance selection on a project. A supplied list must contain at least one event.
+- `inherit`: project only. Remove the override and follow the instance.
+- `off`: remove this configuration and stop sending. A project with its own URL can still send when the instance webhook is off.
+
+Use an HTTP or HTTPS URL of at most 2,048 bytes, without a username, password or fragment. The server's [address policy](/docs/configuration#webhooks) applies. Each new or changed URL needs a `secret` of 32 to 128 printable ASCII characters without spaces. Omit it for an unchanged URL to keep the current key. Changing settings cancels queued deliveries for the affected receiver. A request already in flight can still arrive.
+
+All three operations return `mode`, `url`, `events`, `has_secret`, `enabled`, `available_events` and `deliveries`. The URL and event list describe this scope's own settings; `enabled` accounts for inheritance. Responses never contain the signing key. Project responses never include the instance URL. The test takes no parameters and queues `{"event":"webhook.test","project_id":null}` with the project id in place of `null` for a project test.
+
+Wait at least 10 seconds between tests and let the previous test finish. The endpoint returns `429` if you try again sooner. The instance and each project have separate test limits.
+
+### Receiving a delivery
+
+Verify `X-Lific-Signature` before parsing the body. Compute HMAC-SHA256 over the exact request bytes using the secret as text, prepend `sha256=` to the lowercase hex digest, then compare in constant time. For example, in Python:
+
+```python
+import hmac
+
+def verified(secret, raw_body, signature):
+    expected = b"sha256=" + hmac.new(secret.encode(), raw_body, "sha256").hexdigest().encode()
+    return hmac.compare_digest(expected, signature.encode())
+```
+
+`X-Lific-Event` names the event. Use `X-Lific-Delivery` to recognize retries from the same instance. Lific can send several requests at once, so they may arrive out of order.
+
+| Entity | Event names |
+| --- | --- |
+| Issue | `issue.created`, `issue.updated`, `issue.deleted`, `issue.restored`, `issue.linked`, `issue.unlinked` |
+| Comment | `comment.created`, `comment.updated`, `comment.deleted`, `comment.restored` |
+| Page | `page.created`, `page.updated`, `page.deleted`, `page.restored` |
+| Plan | `plan.created`, `plan.updated`, `plan.deleted` |
+| Step | `plan_step.created`, `plan_step.updated`, `plan_step.deleted` |
+
+Each change includes `event`, `audit_id`, `timestamp` (UTC), `actor` (`id`, `username`, `is_bot`, `transport`), `project` (`id`, `identifier`), `entity_type`, `entity_id`, `entity_label`, `changes` and `snapshot`. An edit can affect several fields. For a transition to `todo`, look for `"status": {"old": "backlog", "new": "todo"}` in `changes`. Scalar values are audit text or `null`. Changes to labels, assignees, waits and relations use `added` or `removed` arrays.
+
+The snapshot shows the entity **when Lific prepared the request body**. It can include a later edit, or be `null` if the item was deleted or moved out of the project. A change that affects other entities, such as finishing a step that closes an issue, can produce a separate event for each one.
+
+Return a `2xx` status within 10 seconds. On other responses or network failures, Lific retries the same bytes and delivery id after 10 seconds, 1 minute, 5 minutes and 30 minutes. The log shows `pending`, `delivered`, `failed` or `cancelled`, with the attempt count, HTTP status and any transport error. Lific discards the body when delivery ends and removes finished log entries older than seven days.
+
+### When a receiver falls behind
+
+Each configured receiver can use two of the four sender slots. Projects that use the instance URL share its slots. When a receiver has 2,048 pending bodies or reaches 32 MiB, Lific waits for space before preparing more bodies for it. If the whole queue fills, Lific pauses at the last audit row it read and resumes there when space opens.
+
+While waiting for one receiver, Lific keeps the audit rows for up to 4,096 more events for it. Beyond that, new deliveries for that receiver fail without an HTTP request. A delivery can also fail before the first attempt if the audit record or entity is malformed. In both cases the error in the delivery log identifies the audit row.

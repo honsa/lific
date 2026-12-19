@@ -1,4 +1,4 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::models::*;
 use crate::error::LificError;
@@ -45,6 +45,7 @@ pub fn get_issue(conn: &Connection, id: i64) -> Result<Issue, LificError> {
                 waits: Vec::new(),
                 needs_human: false,
                 assignees: Vec::new(),
+                claim: None,
             })
         })
         .map_err(|e| match e {
@@ -146,6 +147,7 @@ pub fn get_issue(conn: &Connection, id: i64) -> Result<Issue, LificError> {
     let assignment = super::assignees::assignment(conn, id)?;
     issue.needs_human = assignment.needs_human;
     issue.assignees = assignment.assignees;
+    issue.claim = super::claims::live_claim(conn, id)?;
 
     Ok(issue)
 }
@@ -263,18 +265,22 @@ pub fn resolve_identifier(conn: &Connection, identifier: &str) -> Result<i64, Li
         .parse()
         .map_err(|_| LificError::BadRequest(format!("invalid sequence number in: {identifier}")))?;
 
-    conn.prepare_cached(
-        "SELECT i.id FROM issues i
-         JOIN projects p ON p.id = i.project_id
-         WHERE p.identifier = ?1 AND i.sequence = ?2 AND i.deleted_at IS NULL",
-    )?
-    .query_row(params![project_ident, sequence], |row| row.get(0))
-    .map_err(|e| match e {
-        rusqlite::Error::QueryReturnedNoRows => {
-            LificError::NotFound(format!("issue {identifier} not found"))
-        }
-        _ => e.into(),
-    })
+    let live = conn
+        .prepare_cached(
+            "SELECT i.id FROM issues i
+             JOIN projects p ON p.id = i.project_id
+             WHERE p.identifier = ?1 AND i.sequence = ?2 AND i.deleted_at IS NULL",
+        )?
+        .query_row(params![project_ident, sequence], |row| row.get(0))
+        .optional()?;
+    // LIF-487: an identifier the issue gave up when it moved still names it.
+    // Sequences are never reused (`next_issue_sequence`), so a live match and
+    // an alias match cannot both exist; the live lookup simply runs first.
+    let found = match live {
+        Some(id) => Some(id),
+        None => super::issue_move::resolve_alias(conn, project_ident, sequence)?,
+    };
+    found.ok_or_else(|| LificError::NotFound(format!("issue {identifier} not found")))
 }
 
 /// List issues with optional filters, discarding the `has_more` signal.
@@ -406,6 +412,33 @@ pub fn list_issues_page(
         );
         conditions.push(format!("NOT {holding_wait}"));
         conditions.push("i.status NOT IN ('done', 'cancelled')".to_string());
+        // LIF-525: an issue someone else holds is not theirs to pick up.
+        param_values.push(Box::new(super::claims::now_text()));
+        let now = format!("?{}", param_values.len());
+        let held = match &q.claimant {
+            Some(claimant) => {
+                param_values.push(Box::new(claimant.user_id));
+                let user = format!("?{}", param_values.len());
+                param_values.push(Box::new(claimant.worker.clone()));
+                let worker = format!("?{}", param_values.len());
+                super::claims::held_by_other_sql("i", &now, Some((&user, &worker)))
+            }
+            None => super::claims::held_by_other_sql("i", &now, None),
+        };
+        conditions.push(format!("NOT {held}"));
+    }
+    // LIF-525: idle and recent activity count a claim as activity.
+    if q.idle_before.is_some() || q.touched_since.is_some() {
+        param_values.push(Box::new(super::claims::now_text()));
+        let activity = super::claims::last_activity_sql("i", &format!("?{}", param_values.len()));
+        if let Some(before) = &q.idle_before {
+            param_values.push(Box::new(before.replace('T', " ")));
+            conditions.push(format!("{activity} < ?{}", param_values.len()));
+        }
+        if let Some(since) = &q.touched_since {
+            param_values.push(Box::new(since.replace('T', " ")));
+            conditions.push(format!("{activity} >= ?{}", param_values.len()));
+        }
     }
     if q.blocked == Some(true) {
         conditions.push(format!(
@@ -450,9 +483,13 @@ pub fn list_issues_page(
         Some("priority") => format!(
             "CASE i.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END {dir}, i.sequence {dir}"
         ),
+        // Undated issues sort last in both directions.
+        Some("target_date") => {
+            format!("COALESCE(i.target_date, '') = '', i.target_date {dir}, i.sequence {dir}")
+        }
         Some(other) => {
             return Err(LificError::BadRequest(format!(
-                "invalid order_by '{other}'. Use sort_order, sequence, created, updated, or priority."
+                "invalid order_by '{other}'. Use sort_order, sequence, created, updated, priority, or target_date."
             )));
         }
     };
@@ -502,6 +539,7 @@ pub fn list_issues_page(
             waits: Vec::new(),
             needs_human: false,
             assignees: Vec::new(),
+            claim: None,
         })
     })?;
 
@@ -581,8 +619,10 @@ pub fn list_issues_page(
         // them, in one grouped query.
         let mut waits = super::waits::waits_by_issue(conn, &ids)?;
         let mut assignments = super::assignees::assignments_by_issue(conn, &ids)?;
+        let mut claims = super::claims::claims_by_issue(conn, &ids)?;
         for issue in &mut issues {
             issue.waits = waits.remove(&issue.id).unwrap_or_default();
+            issue.claim = claims.remove(&issue.id);
             if let Some(assignment) = assignments.remove(&issue.id) {
                 issue.needs_human = assignment.needs_human;
                 issue.assignees = assignment.assignees;
@@ -646,7 +686,7 @@ pub fn count_issues_by_status(
 /// Reject assigning a module owned by a different project. An unknown module is
 /// deliberately left to the issue write so its existing foreign-key error is
 /// preserved.
-fn validate_module_project(
+pub(super) fn validate_module_project(
     conn: &Connection,
     project_id: i64,
     module_id: i64,
@@ -670,17 +710,6 @@ pub fn create_issue(conn: &Connection, input: &CreateIssue) -> Result<Issue, Lif
         validate_module_project(conn, input.project_id, module_id)?;
     }
 
-    // Deliberately counts tombstones too (LIF-438): sequence numbers are the
-    // user-visible identifier, and reusing one that a soft-deleted issue still
-    // holds would collide the moment that issue is restored.
-    let next_seq: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM issues WHERE project_id = ?1",
-            params![input.project_id],
-            |row| row.get(0),
-        )
-        .unwrap_or(1);
-
     // LIF-130: wrap the issue INSERT + label inserts in a savepoint so a
     // failed label attach can't leave a half-created issue behind. The id is
     // captured inside the closure because `last_insert_rowid()` after the
@@ -691,7 +720,8 @@ pub fn create_issue(conn: &Connection, input: &CreateIssue) -> Result<Issue, Lif
     // and report an error, which is exactly the split the savepoint exists to
     // prevent — the caller would see a failure and the database a success.
     let description = unescape_text(&input.description);
-    super::savepoint(conn, "create_issue", || {
+    super::audited_edit(conn, "create_issue", || {
+        let next_seq = super::issue_move::next_issue_sequence(conn, input.project_id)?;
         conn.execute(
             "INSERT INTO issues (project_id, sequence, title, description, status, priority, module_id, start_date, target_date, source)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -743,7 +773,7 @@ pub fn update_issue(conn: &Connection, id: i64, input: &UpdateIssue) -> Result<I
         validate_module_project(conn, issue.project_id, module_id)?;
     }
 
-    super::savepoint::<_, Issue>(conn, "update_issue", || {
+    super::audited_edit(conn, "update_issue", || {
         // LIF-441: the precondition is checked inside the savepoint, on the
         // same connection and transaction that writes, so no one can slip a
         // write between the check and the update. Re-read rather than reusing
@@ -2432,6 +2462,55 @@ mod tests {
     }
 
     #[test]
+    fn list_orders_by_target_date_with_undated_last_both_ways() {
+        let pool = test_db();
+        let conn = pool.write().unwrap();
+        let pid = seed_project(&conn, "TST");
+        for (title, target_date) in [
+            ("Undated", None),
+            ("Late", Some("2026-12-01")),
+            ("Cleared", Some("")),
+            ("Early", Some("2026-01-15")),
+            ("Middle", Some("2026-06-30")),
+        ] {
+            create_issue(
+                &conn,
+                &CreateIssue {
+                    project_id: pid,
+                    title: title.into(),
+                    target_date: target_date.map(Into::into),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let titles = |order: &str| -> Vec<String> {
+            list_issues(
+                &conn,
+                &ListIssuesQuery {
+                    project_id: Some(pid),
+                    order_by: Some("target_date".into()),
+                    order: Some(order.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|issue| issue.title)
+            .collect()
+        };
+        assert_eq!(
+            titles("asc"),
+            vec!["Early", "Middle", "Late", "Undated", "Cleared"]
+        );
+        assert_eq!(
+            titles("desc"),
+            vec!["Late", "Middle", "Early", "Cleared", "Undated"]
+        );
+    }
+
+    #[test]
     fn list_rejects_invalid_order_params() {
         let pool = test_db();
         let conn = pool.write().unwrap();
@@ -2448,7 +2527,7 @@ mod tests {
         assert!(matches!(
             bad_col,
             Err(LificError::BadRequest(message))
-                if message == "invalid order_by 'priority; DROP TABLE issues'. Use sort_order, sequence, created, updated, or priority."
+                if message == "invalid order_by 'priority; DROP TABLE issues'. Use sort_order, sequence, created, updated, priority, or target_date."
         ));
 
         let bad_dir = list_issues(

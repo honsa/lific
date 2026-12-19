@@ -1,6 +1,6 @@
 ---
 title: Projects
-description: Create and configure projects, publish them, manage members and roles, arrange your sidebar, keep saved views, read the board and insights, and import from GitHub.
+description: Create and configure projects, publish them, manage members and roles, arrange your sidebar, keep saved views, read the board, insights and agent activity, and import from GitHub.
 ---
 
 A project holds everything else and is the unit of access. The [projects concept page](/docs/concepts/projects) explains identifiers, roles and what deletion destroys. The project's own issues, pages and plans are on [Issues, pages and plans](/docs/rest-api/work); its repository bindings are on [Repositories and commits](/docs/rest-api/repositories).
@@ -9,13 +9,13 @@ A project holds everything else and is the unit of access. The [projects concept
 
 ### GET `/api/projects`
 
-The projects you can read, as a `Project` array in your own sidebar order. With enforcement on, a project you are not a member of is absent rather than an error. Administrators see every project.
+The projects you can read, as a `Project` array in your own sidebar order. A project you are not a member of is absent rather than an error. Administrators see every project.
 
 ### POST `/api/projects`
 
 Creates a project. Any signed-in caller.
 
-Body: `name`, `identifier`, and optional `description` (Markdown, default empty), `emoji` and `lead_user_id`. The identifier is one to five characters, an uppercase letter followed by uppercase letters or digits, and cannot be `DOC`; anything else is `400`.
+Body: `name`, `identifier`, and optional `description` (Markdown, default empty), `emoji`, `lead_user_id` and `conventions`: the template the project's [conventions page](/docs/concepts/pages#conventions-page) starts from, `empty` (default), `ai_managed`, `human_managed` or `human_owned`. The project starts with that page. The identifier is one to five characters, an uppercase letter followed by uppercase letters or digits, and cannot be `DOC`; anything else is `400`. An identifier another project already uses, compared without regard to case, is `409` naming it.
 
 The lead gets a `lead` membership. Leaving `lead_user_id` out, or naming yourself, makes you the lead with no further check; for a connected tool, "yourself" is the person who owns it. Naming **somebody else** gives them lasting access, so it needs a [recent browser session](/docs/rest-api#which-credentials-an-endpoint-accepts).
 
@@ -38,63 +38,73 @@ Changes project settings. **Lead.** Every field is optional: `name`, `identifier
 
 Setting `lead_user_id` to a user also gives them a `lead` membership, so that one change needs a recent browser session. Clearing it does not.
 
-`is_public: true` publishes the project on the anonymous [public read API](/docs/rest-api/public), and `false` withdraws it on the next request. See [Public projects](/docs/public-projects) before turning it on: it exposes existing content, not just what you write afterwards.
+`is_public: true` makes the project readable by everyone through the ordinary routes, [with or without a credential](/docs/rest-api/public), and `false` withdraws that on the next request. See [Public projects](/docs/public-projects) before turning it on: it exposes existing content, not just what you write afterwards.
 
-Changing the identifier renames every issue, page and plan identifier in the project at once; old written references stop resolving. Returns the `Project`.
+Changing the identifier renames every issue, page and plan identifier in the project at once; old written references stop resolving. The new identifier follows the rules for creating one, and one already used by another project is `409`. Returns the `Project`.
 
 ### DELETE `/api/projects/{id}`
 
-Deletes the project and everything in it, immediately and permanently, including anything in its trash. **Lead**, or **administrator** when enforcement is off. The check is repeated inside the delete transaction. Returns `{"deleted": true}`.
+Deletes the project and everything in it, immediately and permanently, including anything in its trash. **Lead.** The check is repeated inside the delete transaction. Returns `{"deleted": true}`.
 
 ### POST `/api/projects/{id}/archive`
 
-Takes the project out of the instance and keeps it as one compressed file in the data directory. Same permission as deleting: **Lead**, or **administrator** when enforcement is off, checked again inside the transaction. Returns `201` with the `ArchivedProject` below. See [Archiving projects](/docs/archiving-projects).
+Takes the project out of the instance and keeps it as one compressed file in the data directory. Same permission as deleting: **Lead**, checked again inside the transaction. Returns `201` with the `ArchivedProject` below. See [Archiving projects](/docs/archiving-projects).
 
 ### GET `/api/archived-projects`
 
-Every archived project, newest first. **Administrator** only, in both modes. Each entry has `id`, `identifier`, `name`, `description`, `emoji`, `file_name`, `size_bytes`, `issue_count`, `page_count`, `archived_at`, `archived_by`, `archived_by_name`, `was_public`, and `file_present`, which is `false` when the file is no longer on disk.
+Every archived project, newest first. **Administrator** only. Each entry has `id`, `identifier`, `name`, `description`, `emoji`, `file_name`, `size_bytes`, `issue_count`, `page_count`, `archived_at`, `archived_by`, `archived_by_name`, `was_public`, and `file_present`, which is `false` when the file is no longer on disk.
 
 ### POST `/api/archived-projects/{id}/unarchive`
 
-Brings the project back from its file. **Administrator** only, in both modes. Returns `{"project_id", "identifier", "was_public"}`. `409` when a live project already has the identifier or the file no longer matches its recorded checksum, `404` when the file is missing, `429` while another archive operation is running.
+Brings the project back from its file. **Administrator** only. Returns `{"project_id", "identifier", "was_public"}`. `409` when a live project already has the identifier or the file no longer matches its recorded checksum, `404` when the file is missing, `429` while another archive operation is running.
 
 ### PUT `/api/projects/reorder`
 
 Sets your own sidebar order. Other people's order is unaffected. Body: `ids`, the project ids in the order you want. Ids you leave out keep their relative order after the ones you list. A duplicate or an id you cannot see is `400`. Returns the reordered `Project` array.
 
-## Sidebar groups
+## Sidebar folders
 
-Groups are private to the person who made them. Every route here works only on your own groups; another person's group answers `404`. Filing a project in a group changes nothing about the project.
+Folders (the routes still say groups) are private to the person who made them. Every route here works only on your own folders; another person's folder answers `404`. Filing a project in a folder changes nothing about the project.
 
-A group has `id`, `user_id`, `name`, `sort_order`, `project_ids`, `created_at` and `updated_at`. `project_ids` lists only projects you can still read, so a project you lose access to drops out of the group without being unfiled.
+Folders nest up to four levels deep, and each level orders its folders and projects together. A folder has `id`, `user_id`, `name`, `parent_id` (null at the top level), `depth` (1 at the top level), `sort_order`, `items`, `project_ids`, `created_at` and `updated_at`. `items` lists what the folder holds in order, each as `{"kind": "folder", "id": 3}` or `{"kind": "project", "id": 7}`; `project_ids` lists just the projects. Both leave out projects you can no longer read, so a project you lose access to drops out of the folder without being unfiled.
+
+Folder names are unique across all your folders, not just within one. A name you already use is `409`. Names are at most 80 characters, and you can have at most 200 folders.
 
 ### GET `/api/project-groups`
 
-Your groups, in order.
+Your folders, depth-first.
+
+### GET `/api/project-groups/layout`
+
+Your whole sidebar tree: `root` (the top level, as items), `groups` (every folder, depth-first) and `max_depth`.
 
 ### POST `/api/project-groups`
 
-Creates a group. Body: `name`. A name you already use is `409`. Returns the group with an empty `project_ids`.
+Creates a folder after the folders already at its level. Body: `name`, optional `parent_id`, and optional `contains`, an item to move into the new folder in the same write. Creating past the depth limit, or a `contains` move that is refused, is `400` and creates nothing. Returns the folder.
+
+### PUT `/api/project-groups/move`
+
+Moves a project or folder. Body: `item`, `parent_id` (null or absent for the top level) and optional `before`, an item already in that folder to place it in front of; without it the item goes last. Moving a folder into itself or one of its subfolders, past four levels, or before an item that is not in the target folder is `400` with a message that says why, and changes nothing. Moving a project you cannot read is `403`. Returns the layout.
 
 ### PATCH `/api/project-groups/{id}`
 
-Renames a group. Body: `name`. Returns the group.
+Renames a folder. Body: `name`. Returns the folder.
 
 ### DELETE `/api/project-groups/{id}`
 
-Deletes a group. Its projects are not touched. Returns `{"deleted": true}`.
+Deletes a folder. What it held moves to its parent, in its place. No project is deleted. Returns `{"deleted": true}`.
 
 ### PUT `/api/project-groups/assign`
 
-Files a project into one of your groups, or out of all of them. Body: `project_id` and `group_id` (null takes the project out of every group). A project sits in at most one of your groups. Filing a project you cannot read is `403`. Returns `{"ok": true}`.
+Moves a project to the end of one of your folders, or to the end of the top level. Body: `project_id` and `group_id` (null for the top level). A project sits in at most one of your folders. Filing a project you cannot read is `403`. Returns `{"ok": true}`.
 
 ### PUT `/api/project-groups/reorder`
 
-Sets the order of your groups. Body: `ids`, group ids in the order you want; groups you leave out follow in their current order. Returns your groups.
+Sets the order of folders among their siblings. Body: `ids`, folder ids in the order you want; within each level, listed folders take the folder positions first and the rest follow in their current order. Projects stay where they are. Returns your folders.
 
 ## Members and roles
 
-The role rules, including what `authz_enforced` changes, are in [Roles](/docs/rest-api#roles). A member record has `project_id`, `user_id`, `role` and `created_at`.
+The role rules are in [Roles](/docs/rest-api#roles). A member record has `project_id`, `user_id`, `role` and `created_at`.
 
 ### GET `/api/projects/{id}/members`
 
@@ -104,7 +114,7 @@ Members with their names: each record adds `username` and `display_name`. **View
 
 Adds a member. **Lead, from a recent browser session**, even for a caller who is a lead: an API key cannot hand out standing access. Both checks run inside the transaction that writes the row.
 
-Body: `user_id` and optional `role` (`viewer`, `maintainer` or `lead`; default `viewer`). An unknown role is `400`; a user who is already a member is `409`. Returns the member record.
+Body: `user_id` and optional `role` (`viewer`, `maintainer` or `lead`; default `viewer`). An unknown role is `400`, an unknown `user_id` is `404`, and a user who is already a member is `409`. Returns the member record.
 
 ```bash
 curl -X POST "$LIFIC/api/projects/1/members" \
@@ -123,7 +133,7 @@ Removes a member. **Lead**, with no recency requirement. Removing the last `lead
 
 ### GET `/api/projects/{id}/my-role`
 
-Your own standing, so a client can decide what to show without reading the roster. **Viewer.** Returns `role` (`viewer`, `maintainer`, `lead`, or null when you are not a member), `enforced` (whether `authz_enforced` is on) and `is_admin`. For a connected tool, the role is its owner's.
+Your own standing, so a client can decide what to show without reading the roster. **Viewer**, or anyone who can read a published project, so a reader with no role gets `{"role": null, "is_admin": false}` instead of `403`. Returns `role` (`viewer`, `maintainer`, `lead`, or null when you are not a member) and `is_admin`. For a connected tool, the role is its owner's.
 
 ## Saved views
 
@@ -131,16 +141,17 @@ Saved views are personal. Every route lists and changes only your own views in o
 
 A view has `id`, `project_id`, `user_id`, `name`, `config`, `is_default`, `created_at` and `updated_at`.
 
-`config` is a string containing JSON, at most 8 KiB. Lific checks only that it parses and never reads inside it. The web UI stores this shape and tolerates missing fields:
+`config` is a string containing JSON, at most 8 KiB. Lific checks only that it parses and never reads inside it. The web UI stores this shape and tolerates missing fields. Each filter is a list of values; views saved by older versions, with one string per filter, still load:
 
 ```json
 {
   "version": 1,
   "layout": "list",
-  "filterStatus": "",
-  "filterPriority": "",
-  "filterLabel": "",
-  "filterModule": "",
+  "filterStatus": ["active", "todo"],
+  "filterPriority": [],
+  "filterLabel": [],
+  "filterModule": [],
+  "filterAssignee": [],
   "searchQuery": "",
   "sortField": "updated",
   "sortDir": "desc",
@@ -192,7 +203,7 @@ Returns:
 
 ### GET `/api/projects/{id}/mention-candidates`
 
-People who can be `@`-mentioned in the project's comments: `user_id`, `username` and `display_name`. **Viewer.** With enforcement on, only the project's members; otherwise every user.
+People who can be `@`-mentioned in the project's comments: `user_id`, `username` and `display_name`. **Viewer.** Only people who can see the project: its members and the instance administrators.
 
 ## Activity
 
@@ -205,15 +216,46 @@ The project's activity, newest first. **Viewer.** Query: `limit` (default 50, at
 Returns `items` and `has_more`. Each item has:
 
 - `id`, `ts`
-- `actor_user_id`, `actor_username`, `actor_display_name` (null once the account is gone) and `actor_is_bot`
+- `actor_user_id`, `actor_username`, `actor_display_name` (null once the account is gone), `actor_is_bot` and, for a connected agent, `actor_owner_username`
 - `transport`: `web`, `mcp`, `api`, `cli` or `system`
 - `entity_type`, `entity_id`, `entity_label`, and `project_id`, `issue_id`, `page_id` where they apply
 - `action`: such as `create`, `update`, `delete`, `attach`, `detach`, `link` or `unlink`
-- `field`, `old_value` and `new_value` for a field change
+- `field`, `old_value` and `new_value` for a field change. A page content edit has `field` set to `content_diff`, `old_value` null and `new_value` holding a unified diff of the change (hunks with three lines of context, no file header) instead of both full bodies. Entries written before this format, or by a direct database update, carry `field: "content"` with the full old and new content.
 
 ### GET `/api/projects/{id}/activity/actors`
 
 Totals per actor in the project. **Viewer.** Each entry has `actor_user_id`, `username`, `display_name`, `is_bot`, `actions`, `last_ts` and `top_transport` (the interface they used most).
+
+### GET `/api/agents/activity`
+
+What connected tools have been doing, across every project you can see; the web UI's Agent activity page draws it. Any signed-in caller. Only bot accounts count as agents, and only actions in projects you can see are counted. An agent's MCP reads count as well as its writes; reads are kept for 30 days.
+
+Query: `window` (`1h`, the default, `24h` or `7d`; anything else is `400`) and `tz`, your offset from UTC in minutes east (default 0), which aligns the buckets to your local clock.
+
+Each action is one of four kinds: `read`, `edit`, `create` (of an issue, page, plan, module, project, label or folder) or `close` (an issue moved to `done` or `cancelled`). A count object has `read`, `edit`, `create` and `close`. Returns:
+
+- `window`, `now` (server time, RFC 3339 UTC) and `bucket_seconds` (300, 3,600 or 86,400)
+- `buckets`: 12, 24 or 7 of them, oldest first, each `start` (RFC 3339 UTC) plus the four counts
+- `totals`: the counts for the whole window
+- `agents`: every agent that acted in the last 30 days, each with `user_id`, `username`, `display_name`, `tool_id` (such as `opencode`), `owner` (`user_id`, `username`, `display_name`), `status` (`active` when it last acted under 10 minutes ago, `idle` under an hour, otherwise `inactive`), `last_seen`, `counts` and `series` (its total actions per bucket)
+- `active_count`: how many agents are `active`
+- `recent`: the latest actions, newest first, at most 30, each with `at`, `kind`, `agent` (`user_id`, `display_name`), `entity_type`, `identifier`, `title`, `detail`, `route` (the web UI path, or null when the item is gone) and `tool` (the MCP tool, for reads)
+
+### GET `/api/home/overview`
+
+The numbers behind the web UI's Home page and a project's overview, across every project you can see. Any signed-in caller.
+
+Query, every field optional: `since` (an ISO 8601 instant; anything else is `400`), `tz` (your offset from UTC in minutes east, default 0, which decides where each day starts) and `project_id`, which narrows every number to that project. A project you cannot see counts as empty rather than an error.
+
+Returns:
+
+- `open_total`: open issues (not `done` or `cancelled`)
+- `age_buckets`: open issues by age, youngest first, with `key` (`week`, `month`, `quarter`, `half` or `older`), `total`, a count per priority (`urgent`, `high`, `medium`, `low`, `none`), `agent_ready` (unassigned, unblocked, not active and not claimed) and `needs_human`
+- `open_trend`: `date` and `count` of open issues at the end of each of the last 91 days, ending today
+- `projects`: `project_id`, `open` and `last_activity` for each project with open issues or any activity
+- `since`: `agents_opened`, `agents_closed`, `people_opened` and `people_closed` after `since`, or null without it
+- `my_done`: `date` and `count` of issues you or your connected tools moved to `done`, for each of the last 84 days, ending today
+- `claims`: open issues under a live claim, most recently claimed first, each with `issue_id`, `project_id`, `identifier`, `title`, `status`, `priority` and `claim`
 
 ## GitHub import
 

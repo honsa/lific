@@ -1,6 +1,6 @@
 [package]
 name = "lific"
-version = "2.11.1"
+version = "3.1.1"
 edition = "2024"
 description = "Local-first, lightweight issue tracker. Single binary, SQLite-backed, MCP-native."
 license = "Apache-2.0"
@@ -67,12 +67,12 @@ serde_json = "1"
 serde_yaml = "0.9"
 
 # MCP
-# rmcp breaks its API within minor versions (1.7 changed the JSON-RPC error
-# constructor; 1.8 changed version negotiation and tool argument errors), and
-# `cargo install` ignores Cargo.lock. Upgrade deliberately, not by resolution.
-# rmcp-macros is listed only to hold it to the same minor as rmcp.
-rmcp = { version = "~1.4", features = ["server", "transport-io", "transport-streamable-http-server", "macros"] }
-rmcp-macros = "~1.4"
+# rmcp has changed behavior within minor versions before (1.7 changed the
+# JSON-RPC error constructor; 1.8 changed version negotiation and tool argument
+# errors), and `cargo install` ignores Cargo.lock. Upgrade deliberately, not by
+# resolution. rmcp-macros is listed only to hold it to the same minor as rmcp.
+rmcp = { version = "~3.9", features = ["server", "transport-io", "transport-streamable-http-server", "macros"] }
+rmcp-macros = "~3.9"
 schemars = "0.8"
 anyhow = "1"
 
@@ -195,6 +195,24 @@ embed-manifest = "1.5"
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.dev.package.blake2]
+opt-level = 3
+# Image decoding, scaling and encoding run in attachment tests at real sizes
+# (a 4000x3000 upload); unoptimized they dominate the test run.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.simd-adler32]
 opt-level = 3
 
 [profile.release]

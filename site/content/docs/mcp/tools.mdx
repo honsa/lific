@@ -3,12 +3,12 @@ title: MCP tools
 description: Every MCP tool Lific exposes, with each parameter, its default and its limits.
 ---
 
-Lific exposes 31 MCP tools. This page lists every parameter each one accepts, as published in its input schema. "Yes" in the Required column means the call fails without it; everything else can be omitted. [MCP](/docs/mcp) covers transports, errors and paging, and [Working with Lific as an agent](/docs/mcp/agents) covers how the tools fit together.
+Lific exposes 32 MCP tools. This page lists every parameter each one accepts, as published in its input schema. "Yes" in the Required column means the call fails without it; everything else can be omitted. [MCP](/docs/mcp) covers transports, errors and paging, and [Working with Lific as an agent](/docs/mcp/agents) covers how the tools fit together.
 
-Arguments are checked against the schema before a tool runs. A missing required parameter, a value of the wrong type, or a parameter the tool does not declare is rejected as a JSON-RPC `-32602 invalid params` error, and the tool never runs. Unknown parameters are refused on every tool, so a misspelled optional parameter cannot be dropped while the tool answers a different question. The message names the unknown key, suggests the closest valid name when one is close, and lists the valid ones:
+Arguments are checked against the schema before a tool runs. A missing required parameter, a value of the wrong type, or a parameter the tool does not declare is rejected as a failed tool result (`isError: true`), and the tool never runs. Unknown parameters are refused on every tool, so a misspelled optional parameter cannot be dropped while the tool answers a different question. The message names the unknown key, suggests the closest valid name when one is close, and lists the valid ones:
 
 ```text
-Unknown parameter `comments` in get_issue. Did you mean `include_comments`? Valid parameters: `identifier`, `include_comments`.
+Unknown parameter `comments` in get_issue. Did you mean `include_comments`? Valid parameters: `identifier`, `identifiers`, `include_comments`.
 ```
 
 The same check applies inside nested objects, such as plan steps and `create_issue` batch items, where the message says `Unknown field` and names the nested object. Everything a tool itself refuses comes back as a result whose text starts with `Error:`.
@@ -17,7 +17,62 @@ The same check applies inside nested objects, such as plan steps and `create_iss
 
 Module, label and folder names are matched as sent first. When nothing matches, a name that a client HTML-escaped on the way in (`Infra &amp; Ops`) is tried once more with `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;` and `&#x27;` decoded. A name that really contains one of those sequences still matches itself, and a second miss reports the name as you sent it.
 
+Those names also match regardless of case, so `backend` finds `Backend`. An exact match always wins: a project holding both `Web` and `web` gets the one you spelled, and a spelling that matches neither exactly but both by case is refused with both names listed. A name that matches nothing lists the project's names, closest first, up to ten:
+
+```text
+Error: Not found: module 'Frontend' not found in project; valid modules: 'Backend', 'Docs', 'Web UI'
+```
+
 When MCP is reached over HTTP and the server knows its public origin, the output renders issue, project, page, plan, module and comment references as Markdown links to the web UI. A comment link carries an anchor that scrolls its thread to that comment. Configure [`server.public_url`](/docs/configuration) for a deployment behind a proxy; without it, a direct request's `Host` is used only when it is on the allowlist. Local stdio has no external hostname, so references stay plain identifiers.
+
+## Tool annotations
+
+Every tool carries MCP annotations, so a client can decide which calls to run without asking. All tools set `openWorldHint: false`: they touch only this Lific instance.
+
+| Annotation | Tools |
+| --- | --- |
+| `readOnlyHint: true` | `export`, `get_activity`, `get_attachment`, `get_board`, `get_briefing`, `get_issue`, `get_page`, `get_plan`, `list_attachments`, `list_comments`, `list_issues`, `list_resources`, `search` |
+| `destructiveHint: false` (additive writes) | `add_comment`, `create_issue`, `create_page`, `create_plan`, `link_issues`, `upload_attachment` |
+| `destructiveHint: true` | every other tool, including `delete`, the `edit_*` and `update_*` tools, `bulk_update`, `manage_resource`, `move_issue` and `unlink_issues` |
+| `idempotentHint: true` | `bulk_update`, `delete`, `delete_comment`, `link_issues`, `unlink_issues` |
+
+`get_briefing(since='last')` stores where you left off, and every read is counted on the Agent activity page; neither changes your issues or pages, so the reads stay read-only.
+
+## Retrying a create with `op_key`
+
+A create can commit on the server while its reply is lost to a client timeout, and calling again would file a duplicate. `create_issue` (single and batch), `add_comment`, `create_page` and `create_plan` take an optional `op_key`: any unique string, at most 255 bytes. Send the same `op_key` when you retry:
+
+- The same key and the same arguments return the first call's result, starting with `Replayed op_key "...": this call already ran, so nothing new was written.` A batch replays as a whole. The similar-issues hint is not repeated.
+- The same key with different arguments, or on a different tool, is refused with `Error: Conflict: op_key "..." was already used for a different request` and writes nothing.
+- A call that failed records no key, so a corrected retry with the same key goes through.
+- A replay needs the same permission a new create would, and a session bound to another project never gets this one's result.
+- A retry sent while the first call is still writing waits for it and gets the replay.
+- A result over 1 MiB is not kept. The retry still writes nothing and says to read what was created.
+
+The key is recorded in the same transaction as the write, so it exists exactly when the write committed. Keys belong to the caller's account and are kept for 24 hours. `lific mcp --remote` adds a key to every create that lacks one and retries once after a lost connection, so agents behind it get this without sending keys themselves.
+
+## Structured results
+
+`list_issues`, `search`, `list_resources` and `get_briefing` declare an `outputSchema` and return `structuredContent` alongside their text, so a client that calls tools from code can read fields instead of parsing lines. The text is the same as without it. `list_issues` returns `issues` with each row's identifier, title, status and priority. `search` returns `results` with each hit's type, id, identifier and title; a comment or attachment hit carries the identifier of the issue or page it belongs to. `list_resources` returns the `resource_type` and its `items`: projects, modules, labels and folders by `name`, issues, pages and plans by `title`, with ids, identifiers and status where they have them. `get_briefing` returns the `project` and its `sections` in order, each with a stable `section` key (`conventions`, `human_queue`, `changes`, `plans`, `due`, `blocked`, `workable`, `pages`, `active`, `stale`, `triage`), its full `total`, and the `items` its lines show. A row carries a `url` when its text renders a link, and a paged list carries `next_offset` when more results follow. Empty answers return empty arrays; a failed call returns only its `Error:` text.
+
+## Tool surface version
+
+The `initialize` result says which version of this tool list the server has, so a wrapper or script written against these tools can check it instead of comparing `tools/list` field by field:
+
+```json
+"capabilities": {
+  "experimental": {
+    "dev.lific/toolSurface": {
+      "version": 1,
+      "fingerprint": "sha256:<64 hex digits>"
+    }
+  }
+}
+```
+
+`version` goes up by one whenever anything in `tools/list` changes: a tool added or removed, a name, description, parameter, schema or annotation. Releases that leave the tools alone keep the number. `fingerprint` is the SHA-256 of `tools/list` with the tools sorted by name and every object's keys sorted, serialized without whitespace. It is the same for every session, bound or not. Servers older than 3.0 send neither. The field is in capabilities rather than the instructions, so agents do not pay context for it.
+
+The [multi-instance proxy](/docs/mcp/multi-instance) compares these versions before it compares definitions, and relays the shared version and fingerprint in its own `initialize`. Those describe the servers' tools before the proxy adds the `instance` argument and `list_instances`.
 
 ## Which tools use a repository binding
 
@@ -34,7 +89,7 @@ On an unbound session these calls fail with `project required (this session has 
 
 ### `list_issues`
 
-Lists issues in one project, or across the projects of the people you name with `members`, filtered and paged. Each row shows the identifier, status, priority, title, labels and module, then any waits, who must do it, and checklist progress.
+Lists issues in one project, or across the projects of the people you name with `members`, filtered and paged. Each row shows the identifier, status, priority, title, labels and module, then the due date, any waits, who must do it, and checklist progress.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -44,13 +99,14 @@ Lists issues in one project, or across the projects of the people you name with 
 | `priority` | `string` | No | `urgent`, `high`, `medium`, `low` or `none`. |
 | `module` | `string` | No | Module name. |
 | `label` | `string` | No | Label name. |
-| `workable` | `boolean` | No | `true` returns open issues (not `done` or `cancelled`) whose blockers are all `done` and that have no wait still holding. |
+| `workable` | `boolean` | No | `true` returns open issues (not `done` or `cancelled`) whose blockers are all `done`, that have no wait still holding, and that no other worker has [claimed](/docs/concepts/issues#claims). Issues you hold stay in. |
 | `blocked` | `boolean` | No | `true` returns issues with at least one blocker that is not `done`, or a wait still holding, whatever their own status. Each row lists its open blockers as `blocked_by:APP-3,APP-7`. |
+| `stale` | `boolean` | No | `true` returns active issues nobody has touched for the instance's stale threshold (default 3 days): no edit, comment, label change or claim since, and no live claim. Not with `statuses` or a `status` other than `active`. |
 | `created_since` | `string` | No | ISO date or datetime, inclusive, e.g. `2026-06-01`. |
 | `created_until` | `string` | No | ISO date or datetime, exclusive. |
 | `updated_since` | `string` | No | ISO date or datetime, inclusive. |
 | `updated_until` | `string` | No | ISO date or datetime, exclusive. |
-| `order_by` | `string` | No | `sort_order` (default), `sequence`, `created`, `updated` or `priority`. |
+| `order_by` | `string` | No | `sort_order` (default), `sequence`, `created`, `updated`, `priority` or `target_date`. With `target_date`, issues without one come last in either direction. |
 | `order` | `string` | No | `asc` (default) or `desc`. |
 | `limit` | `integer` | No | Default 50, capped at 500. |
 | `offset` | `integer` | No | Zero-based. |
@@ -71,7 +127,7 @@ Every row that has waits carries one token per wait, whatever the filters:
 | `due_since:2026-09-28` | A date wait whose window has started. It no longer blocks. |
 | `overdue_since:2026-09-30` | A date wait whose last day has passed, dated from the day after it. It no longer blocks. |
 
-Notes are left out of the tokens; `get_issue` prints them. An issue a person must do carries `for:human` (any person) or `for:@ada,@bob` (named people). Rows without the token are free for any agent; `workable` does not filter on it, so check it before picking up work, or pass `assignee="none"`. An issue whose description contains a Markdown task list ends its row with its progress, such as `checklist: 2/5`. Issues without task items carry no marker.
+Notes are left out of the tokens; `get_issue` prints them. An issue a person must do carries `for:human` (any person) or `for:@ada,@bob` (named people). Rows without the token are free for any agent; `workable` does not filter on it, so check it before picking up work, or pass `assignee="none"`. An issue whose description contains a Markdown task list ends its row with its progress, such as `checklist: 2/5`. Issues without task items carry no marker. An issue under a live claim ends its row with `| claimed by @ada (worker p-1a2b3c4d) until 2026-11-26 12:15 UTC`. An issue with a due date (`target_date`) carries it after the module, such as `due:2026-11-20`; an issue without one carries no token.
 
 #### Your work across projects
 
@@ -97,16 +153,23 @@ With `members`, the listing matches the web home page's "My active issues": `act
 
 ### `get_issue`
 
-Returns one issue: title, status, priority, module, labels, checklist progress, who must do it, relations, waits, description and a window of its comments.
+Returns one issue, or up to 50: title, status, priority, module, `seq`, labels, checklist progress, who must do it, relations, waits, description and a window of its comments.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `identifier` | `string` | Yes | Issue identifier, e.g. `PRO-42`. |
-| `include_comments` | `string` | No | `recent` (default, the newest 3), `all` (the newest 500) or `none` (the count only). Any other value is an error. |
+| `identifier` | `string` | Unless `identifiers` | Issue identifier, e.g. `PRO-42`. |
+| `identifiers` | `string[]` | No | Up to 50 issue identifiers to read in one call, instead of `identifier`. |
+| `include_comments` | `string` | No | `recent` (default, the newest 3), `all` (the newest 500) or `none` (the count only). Any other value is an error. Applies to every issue in a batch. |
+
+Every comment mode also includes a **Decisions** section when decisions exist. It lists the newest decision comments within 50 entries and 32 KiB, with less space used when necessary to fit the issue's description. Each summary uses the first prose line after leading Markdown headings and fenced code blocks, shortened to 320 characters. A final line counts omitted decisions and points to `list_comments identifier=APP-1 kind=decision`. This section is independent of the comment window.
+
+The status line ends with the issue's `seq`, for example `Status: active | Priority: high | Module: API | seq: 118`. Pass it to [`update_issue`](#update_issue) as `expected_seq` to refuse the write if the issue changes in the meantime.
 
 Relation lines include each related issue's current status, for example `Blocked by: APP-42 (done)`.
 
 An issue a person must do has an `Assigned: human (a person must do this)` or `Assigned: @ada, @bob (a person must do this)` line. An unassigned issue has none.
+
+An issue under a live claim has a `Claimed by @ada (worker p-1a2b3c4d) until 2026-11-26 12:15 UTC` line, ending in `(you)` when you hold it.
 
 When the description contains a Markdown task list, a `Checklist: 3/5 done` line follows the status and labels. A task item is a list item (`-`, `*`, `+`, `1.` or `1)`) that starts with `[ ]`, `[x]` or `[X]`, nested or not. Items inside fenced code blocks are not counted, so a task list quoted as an example does not become the issue's checklist.
 
@@ -120,6 +183,8 @@ Each wait prints on its own line after the relations, with its note in parenthes
 A comment that recorded closing evidence (see `update_issue`) is marked `[verification]` after its timestamp, here and in `list_comments`.
 
 Comments print oldest first in every mode, and each mode reads only the rows it prints. When the thread is longer than the window, the comment header says how many it is showing and points at `list_comments`. The whole response is held to a 2 MiB budget, description included. If the comments would exceed it, fewer are shown and the header says the size budget cut them. An issue whose description alone leaves no room for its newest comment returns an error that sends you to `list_comments`.
+
+With `identifiers`, each issue prints exactly as a single read would, in the order given, separated by a `=====` line. An identifier that cannot be read (unknown, malformed, or in a project you cannot see) becomes its own line, such as `APP-99: Error: Not found: issue APP-99 not found`, and the rest of the batch still returns. Pass `identifier` or `identifiers`, not both. The 2 MiB budget covers the whole batch: when the next issue would not fit, the response ends with `Not shown, past the response size budget:` and the identifiers left to read.
 
 ### `create_issue`
 
@@ -137,13 +202,21 @@ Creates an issue, or up to 50 at once, and returns the new identifiers.
 | `start_date` | `string` | No | ISO 8601 date, e.g. `2026-06-01`. |
 | `target_date` | `string` | No | ISO 8601 date, e.g. `2026-06-15`. |
 | `assignees` | `string[]` | No | Who must do it: `["human"]` for any person, or usernames (`"me"` is you, or the person who connected you). Omit to leave it free for agents. See [Assignment](/docs/concepts/issues#assignment). |
-| `issues` | `object[]` | No | A batch of 1 to 50 issues. Each item takes `title` (required) and any of the fields above except `project`. |
+| `blocks` | `string[]` | No | Issue identifiers the new issue blocks. |
+| `blocked_by` | `string[]` | No | Issue identifiers that block the new issue. |
+| `relates_to` | `string[]` | No | Issue identifiers the new issue relates to. |
+| `issues` | `object[]` | No | A batch of 1 to 50 issues. Each item takes `title` (required) and any of the fields above except `project` and `op_key`. |
+| `op_key` | `string` | No | Retry key for the whole call. See [Retrying a create](#retrying-a-create-with-op_key). |
 
 Attachment links (`/api/attachments/12`) in the description are linked to the new issue.
+
+Relations are written in the same transaction as the issue, so an unknown identifier creates nothing and the error names the reference, such as `blocks[1]: issue APP-99 not found`. As with `link_issues`, you need Maintainer on the other issue's project as well. The confirmation adds a `Linked:` line, such as `Linked: blocks APP-3; relates_to APP-5`, and an issue you just linked is not offered as a duplicate.
 
 After the confirmation, the response lists up to three open issues in the same project that look like duplicates, under `Similar open issues:`, so you can link or cancel one right away. An issue qualifies when it shares at least two significant title words with the new one (one, if the new title has only one), and at least one of them appears in its own title. Significant means three or more characters and not a filler word such as "add", "fix" or "the". Done and cancelled issues are never listed, and the section is left out when nothing qualifies.
 
 To file a burst of issues, pass `issues` instead of `title`. Only `project` may accompany it; any other top-level field is an error, not a default for the items. The batch is one transaction: if any item is invalid (an empty title, an unknown module, a bad status), nothing is created and the error names the item, such as `issues[1]: module 'Nonexistent' not found in project`. The response lists each new issue on its own line, in item order. The duplicate hint shrinks to identifiers on the item's line, as in `- APP-8: Title (similar open: APP-3)`, and issues from the same batch are never listed as each other's duplicates.
+
+In a batch, an item's `blocks`, `blocked_by` and `relates_to` may also name another item of the same batch: by index (`"2"` or `"issues[2]"`) or by its title, matched exactly apart from letter case. An item may name one that comes after it. A title shared by two items must be named by index instead. The item's line shows what it was linked to, as in `- APP-8: Schema (blocks APP-9, APP-3)`.
 
 ### `update_issue`
 
@@ -163,12 +236,29 @@ Changes the fields you pass and leaves the rest alone. Text fields are replaced 
 | `expected_seq` | `integer` | No | Concurrency check. The update is refused if the issue's `seq` is no longer this value. Omit for last-writer-wins. |
 | `assignees` | `string[]` | No | Replaces who must do it. `[]` frees it for agents, `["human"]` marks it for any person, usernames name people. |
 | `evidence` | `string` | No | How the work was verified, in Markdown. Only with `status: "done"` on an issue that is not already done. Saved as a verification comment. |
+| `claim` | `boolean` | No | `true` holds the issue for you for a limited time, or extends the claim you hold. `false` releases it. See [Claims](/docs/concepts/issues#claims). |
+| `claim_minutes` | `integer` | No | How long the claim lasts, 1 to 1440 minutes. Default 15. Only with `claim: true`. |
+| `worker` | `string` | No | The worker id an earlier claim reported, to resume that claim from a new stdio session, which keeps working as that worker. Only with `claim` set. Over HTTP, send the id as the `X-Lific-Worker` header instead; a `worker` that differs from the header is refused. |
+
+A claim is refused while someone else holds the issue; the error names the holder and when the claim ends, and nothing else in the call changes. A claim on a `todo` or `backlog` issue moves it to `active` unless the call sets `status`. A `done` or `cancelled` issue cannot be claimed. The response ends with `Claim held until 2026-11-26 12:15 UTC as worker p-1a2b3c4d.` (or `Claim renewed ...`); call again before that time to keep it. Releasing a claim nobody holds succeeds with `No live claim to release.`; releasing someone else's is refused.
 
 A refused `expected_seq` returns an error naming the current `seq` and a one-line summary of the issue's current state. Moving an issue to or from `done` completes or reopens the plan steps that mirror it, and the response lists those steps.
 
 `evidence` records what was checked (the test command that passed, its counts, what a person looked at) as a comment of kind `verification`, written in the same transaction as the close. The response names the new comment, and `get_issue` and `list_comments` mark it `[verification]`. It is refused when empty, with any status other than `done` (including `cancelled`, since cancelled work has nothing to verify), and on an issue that is already done; use `add_comment` for those. A refusal changes nothing, including the other fields in the call. The comment is authored by the caller, who can edit or delete it like any other.
 
 Closing an issue whose description still has unchecked task items succeeds, and the response ends with a warning such as `Warning: 2 of 5 checklist items still unchecked.`
+
+### `move_issue`
+
+Moves an issue to another project. Needs maintainer rights on both projects.
+
+| Name | Type | Required | Description |
+| --- | --- | --- | --- |
+| `identifier` | `string` | Yes | Issue identifier, e.g. `PRO-42`. |
+| `project` | `string` | Yes | Target project identifier. Never taken from a binding. |
+| `module` | `string` | No | Module in the target project. Omitted: a module with the same name as the current one is kept, otherwise the module is cleared. |
+
+The issue takes the next number in the target project, and its old identifier keeps resolving: `get_issue`, links and `search` all find the issue by either. Comments, relations, waits, history, attachments and plan steps stay attached. Labels are matched by name in the target project. The response starts with `Moved APP-12 to OPS-4:`, and names any label the target has no label of that name for, a module it cleared, and any assignee who cannot see the target project and was unassigned. A claim on the issue ends with the move. `get_issue` lists the identifiers an issue had before under `Formerly:`. Moving an issue to the project it is already in is an error.
 
 ### `bulk_update`
 
@@ -213,7 +303,7 @@ Groups a project's issues into columns.
 | `include_closed` | `boolean` | No | Include `done` and `cancelled` issues. Default `false`. |
 | `max_per_column` | `integer` | No | Cap the issues shown per column. A trailing `… +N more (use list_issues)` line reports the rest. |
 
-Grouped by status, closed columns appear as a count with no rows unless `include_closed` is set. Grouped by priority or module, closed issues are left out and a closing line reports how many. The board reads at most 500 issues and prints a warning when a project has more; page through `list_issues` instead. Rows carry the same wait tokens as `list_issues` (`waiting_on:@ada-lovelace`, `due_since:2026-09-28`), but no checklist marker.
+Grouped by status, closed columns appear as a count with no rows unless `include_closed` is set. Grouped by priority or module, closed issues are left out and a closing line reports how many. The board reads at most 500 issues and prints a warning when a project has more; page through `list_issues` instead. Rows carry the same due date and wait tokens as `list_issues` (`due:2026-11-20`, `waiting_on:@ada-lovelace`, `due_since:2026-09-28`), but no checklist marker.
 
 ### `link_issues`
 
@@ -279,8 +369,11 @@ Lists projects, modules, labels, folders, pages, issues or plans. It is the disc
 | `roles` | `string[]` | No | Projects only: the roles that count for `members`: `lead`, `maintainer`, `viewer` or `all` (default). Without `members`, means your own roles. |
 | `statuses` | `string[]` | No | Projects only: which per-status issue counts each row prints: `backlog`, `todo`, `active`, `done`, `cancelled` or `all` (default). `[]` prints none. |
 | `show_members` | `string[]` | No | Projects only: roles whose members are all named, uncapped: `lead`, `maintainer`, `viewer` or `all`. `[]` prints only counts per role. |
+| `verbose` | `boolean` | No | Projects only: print each description in full. By default a row shows the description's first line, up to 100 characters, with `…` when anything was left out. |
 
-Projects are sorted by recent activity, and each row carries its workable-issue count, active-plan count and how long ago anything happened. It then shows the project's members by role, your own role, and its issue count per status:
+A project's [conventions page](/docs/concepts/pages#conventions-page) is marked in page listings: its line ends with `(this project's conventions page)`, or `(this project's conventions page, turned off)`, and its structured row has `conventions: true`.
+
+Projects are sorted by recent activity, and each row carries a one-line description, its workable-issue count, active-plan count and how long ago anything happened. It then shows the project's members by role, your own role, and its issue count per status:
 
 ```text
 - APP | App (3 workable, last activity 2h ago) | lead @alice · maintainers @bob, @carol · 12 viewers | you: maintainer | 2 active · 5 todo · 9 backlog · 40 done
@@ -306,11 +399,12 @@ Creates or updates a project, module, label or folder. Deletion is `delete`.
 | `status` | `string` | No | Modules only: `backlog`, `planned`, `active` (default on create), `paused`, `done` or `cancelled`. |
 | `color` | `string` | No | Labels only: hex color, e.g. `#EF4444`. Defaults to `#6B7280` on create. |
 | `emoji` | `string` | No | Project or module icon: `lucide:<Name>` or a literal emoji. Omit to leave it unchanged; pass `""` to clear it. |
+| `conventions` | `string` | No | Projects only. The [conventions page](/docs/concepts/pages#conventions-page) template: `empty` (default on create), `ai_managed`, `human_managed` or `human_owned`. On update, also `none`. |
 
 | Resource and action | Required | Fields applied |
 | --- | --- | --- |
-| project, create | `name`, `identifier` | `description`, `emoji`. An authenticated caller becomes the project's primary lead. |
-| project, update | `project` | `name`, `identifier`, `description`, `emoji`. Passing `current_name` without `project` is an error. |
+| project, create | `name`, `identifier` | `description`, `emoji`, `conventions`. An authenticated caller becomes the project's primary lead. The project starts with a **Conventions** page holding the chosen template. |
+| project, update | `project` | `name`, `identifier`, `description`, `emoji`, `conventions`. Passing `current_name` without `project` is an error. |
 | module, create | `project`, `name` | `description`, `status`, `emoji` |
 | module, update | `project`, `current_name` | `name`, `description`, `status`, `emoji` |
 | label, create | `project`, `name` | `color` |
@@ -319,6 +413,8 @@ Creates or updates a project, module, label or folder. Deletion is `delete`.
 | folder, update | `project`, `current_name` | `name` |
 
 Updating a project takes `lead`. Module, label and folder changes take `maintainer`. An unsupported pair returns a line naming the accepted types and actions.
+
+On a project update, a `conventions` template creates the conventions page for a project that has none, and `none` stops the briefing reminding you that it has none. Both are refused while the project has a conventions page. The tool's description asks the agent to check with the user how the project will work with agents before it picks a template.
 
 ### `delete`
 
@@ -330,13 +426,13 @@ Deletes one resource.
 | `identifier` | `string` | Yes | `APP-1` for an issue, `APP-DOC-1` or `DOC-1` for a page, `APP-PLAN-2` for a plan, `APP` for a project, or the name of a module, label or folder. |
 | `project` | `string` | Depends | Required when deleting a module, label or folder, since those are found by name within a project. |
 
-A deleted issue goes to the [trash](/docs/concepts/issues#deleting-and-restoring) with its comments. Deleting a project takes `lead`, or an administrator when membership is not enforced. An unrecognized `resource_type` returns a line naming the accepted values.
+A deleted issue goes to the [trash](/docs/concepts/issues#deleting-and-restoring) with its comments. Deleting a project takes `lead`. An unrecognized `resource_type` returns a line naming the accepted values.
 
 ## Pages
 
 ### `get_page`
 
-Returns one page: its status, folder, labels, pin state and timestamps, then its content. A page of up to 30,000 characters comes back whole. A longer one comes back as its outline plus its opening, and you read the rest by section or by offset. The budget keeps a response under the roughly 50 KB at which agent harnesses silently cut tool output off.
+Returns one page: whether it is the project's conventions page, its status, folder, `seq` (what [`update_page`](#update_page) checks `expected_seq` against), labels, pin state and timestamps, then its content. A page of up to 30,000 characters comes back whole. A longer one comes back as its outline plus its opening, and you read the rest by section or by offset. The budget keeps a response under the roughly 50 KB at which agent harnesses silently cut tool output off.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -375,8 +471,10 @@ Creates a page in a project, or a workspace page when `project` is omitted.
 | `folder` | `string` | No | Folder name. Needs `project`. |
 | `status` | `string` | No | `draft` (default), `active`, `complete` or `archived`. |
 | `labels` | `string[]` | No | Label names. Labels belong to a project, so this is ignored on workspace pages. |
+| `conventions` | `boolean` | No | Make it the project's [conventions page](/docs/concepts/pages#conventions-page). Refused while the project has one, and on workspace pages. |
+| `op_key` | `string` | No | Retry key. See [Retrying a create](#retrying-a-create-with-op_key). |
 
-Workspace pages take an administrator when membership is enforced.
+Workspace pages take an administrator.
 
 `create_page`, `update_page` and `edit_page` all accept content over the 30,000-character read budget of `get_page`. When the saved content is over it, the response adds one line saying so and suggesting a split, or moving old history to an archive page, because readers will get an outline instead of the whole page.
 
@@ -421,6 +519,7 @@ Creates a plan and its whole step tree in one call. See [Plans](/docs/concepts/p
 | `title` | `string` | Yes | Plan title. |
 | `anchor_issue` | `string` | No | Issue this plan breaks down, e.g. `APP-42`. Moving it to `done` archives the plan. |
 | `steps` | `PlanStep[]` | No | The nested step tree. |
+| `op_key` | `string` | No | Retry key. See [Retrying a create](#retrying-a-create-with-op_key). |
 
 A `PlanStep` object:
 
@@ -493,6 +592,8 @@ Adds a comment to an issue or page, authored by the caller. Returns the comment'
 | --- | --- | --- | --- |
 | `identifier` | `string` | Yes | `APP-1` for an issue, `APP-DOC-1` for a project page, `DOC-1` for a workspace page. |
 | `content` | `string` | Yes | Markdown. At most 262144 bytes. |
+| `kind` | `string` | No | `comment` (default) or `decision`. Decisions appear in the separate `get_issue` summary section. |
+| `op_key` | `string` | No | Retry key. See [Retrying a create](#retrying-a-create-with-op_key). |
 
 Commenting takes `viewer`. `@username` [mentions](/docs/concepts/comments-and-activity#mentions) in the body are resolved when the comment is saved.
 
@@ -503,6 +604,7 @@ Returns one page of a thread, newest first by default.
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `identifier` | `string` | Yes | Issue, project page or workspace page identifier. |
+| `kind` | `string` | No | Filter to `comment`, `decision`, or `verification` before counting and pagination. Preserve it when following continuation offsets. |
 | `author` | `string` | No | Only comments by this username. |
 | `order` | `string` | No | `desc` (default, newest first) or `asc` (oldest first). |
 | `limit` | `integer` | No | Default 50, capped at 500. |
@@ -536,31 +638,35 @@ Deletes a comment. Only the author or an administrator can delete.
 
 ### `get_briefing`
 
-Summarizes a project for an agent resuming work, in one bounded read of at most 6,000 characters. Call it first in a session instead of rebuilding the picture from searches, pages, issue lists and plans.
+Summarizes a project for an agent resuming work, in one bounded read of at most 6,000 characters plus the project's conventions. Call it first in a session, as `get_briefing(project='APP', since='last')`, instead of rebuilding the picture from searches, pages, issue lists and plans.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
 | `project` | `string` | No | Project identifier. Falls back to the repository binding; required on an unbound session. |
-| `since` | `string` | No | ISO date or datetime. Adds a section for what changed strictly after it. Read like `get_activity`'s `since`: UTC unless an offset is given. |
+| `since` | `string` | No | `last`, or an ISO date or datetime. Adds a section for what changed since your previous briefing of this project, or strictly after the date. A date is read like `get_activity`'s `since`: UTC unless an offset is given. |
 | `pages` | `string[]` | No | Page identifiers to report on, such as the pages an `AGENTS.md` tells agents to read. At most 10 are reported; duplicates count once. Without it, the three most recently updated pages are shown. |
 
-It takes `viewer` on the project. Everything is read from live records at call time; nothing is stored or summarized by a model.
+It takes `viewer` on the project. Everything is read from live records at call time; nothing is summarized by a model.
 
-The response opens with the current time and a `since` value to pass next time. That cursor is one second before the briefing, because `since` is strict and timestamps have one-second resolution: a change written later in the briefing's own second is reported next time instead of never, and changes from that second may be reported twice.
+The one thing a briefing stores is where it left off: a position in the audit log, kept per caller and project. Every briefing moves it, with or without `since`, and `since='last'` reports the changes after it, so two briefings in a row never repeat or skip a change, even within the same second. Each bot key keeps its own position, separate from its owner's. The first `since='last'` on a project says there is no earlier briefing to resume from and starts the mark there.
 
 Sections follow in this order, and a section with nothing to report is left out:
 
 | Section | What it lists |
 | --- | --- |
-| Since the cursor | Only with `since`. Counts of issues created, closed (`done` or `cancelled`) and otherwise moved, and pages edited, then the most recent of each kind. Status changes are net per issue, so an issue moved and moved back is not listed. When nothing changed, the header says so instead. |
+| Conventions | The project's [conventions page](/docs/concepts/pages#conventions-page), when it has text and is turned on, with its headings moved one level down. Up to 4,000 characters, cut at a line break, then how much was shown and the `get_page` call that reads the rest. This section does not count against the 6,000-character budget. A project that has never had a conventions page gets a one-line reminder in the header instead, naming the `manage_resource` call that creates one or turns the reminder off. |
+| Human queue | Open issues assigned to a person (`human` or named people) in every project you can view, not only this one. Ranked by how many open issues each blocks, then due date (undated last), then age, oldest first. Each line shows who it is for, how many it blocks, its due date, the day it was opened, and other queue items with the same title as possible duplicates. Counts stop at 500. |
+| Since your last briefing, or since the date | Only with `since`. Counts of issues created, closed (`done` or `cancelled`) and otherwise moved, pages edited, and comments added, then the most recent of each kind with who made it (`by @name`; system writes name no one). A comment shows its first line. Status changes are net per issue, so an issue moved and moved back is not listed. Changes to deleted issues, pages and comments are left out. When nothing changed, the header says so instead. |
 | Active plans | Each with its progress and the next open step: the first unfinished step in tree order, descending into its first unfinished child. When that step mirrors an issue in a project you cannot view, the issue is not named. |
 | Due to check | Open issues with a date wait whose window has arrived, most overdue first, each with its wait line. These no longer block, so this is where the follow-up surfaces; clear the wait with `unlink_issues` when it is done. |
 | Blocked | Open issues with an unresolved blocker or a wait still holding, each naming its blocking issues and their status, and its holding waits (`waiting on @ada-lovelace (note)`, `waiting until 2026-09-28..29`). A blocker in a project you cannot view is counted, not named. |
-| Workable, not yet active | Issues ready to start, highest priority first. Active issues have their own section. |
-| Key pages, or recently updated pages | Identifier, title, `seq`, size in characters, and whether the page changed since the cursor (or when it was last updated). Page bodies are never included. A page that does not exist and one you cannot view both read `not found`. |
-| Active | Active issues, highest priority first. |
+| Workable, not yet active | Issues ready to start, highest priority first, leaving out any another worker has claimed. Active issues have their own section. |
+| Key pages, or recently updated pages | Identifier, title, `seq`, size in characters, and whether the page changed since the cursor (or when it was last updated). Page bodies are never included. A page that does not exist and one you cannot view both read `not found`. The recently updated list leaves out the conventions page; name it in `pages` to have it listed. |
+| Active | Active issues touched or claimed within the stale threshold, highest priority first, each with how long it has been idle (`idle 2d`, `idle 5h`, `idle <1h`). |
+| Stale active | Active issues nobody has touched or claimed for the instance's stale threshold (default 3 days), each with its idle age. An active issue says work is in progress; these are ones whose sessions likely ended. Resume one, or move it back to `todo`. `list_issues(stale=true)` lists them all. The server moves any left alone for 14 days (`stale_active_reset_days`) back to `todo` itself, with a comment. |
+| Needs triage | Active plans with no activity for 30 days or more (the plan itself, or any step created or edited), longest idle first, with progress and the date of the last activity; then active modules with no open issue, by name, each with how many closed issues it holds. Nothing here is changed for you: finish, archive or close each, or plan its next work. |
 
-Issue sections show up to 8 lines, plans up to 5, each kind of change up to 5, and titles are cut at 80 characters. If the whole response is still over 6,000 characters, lines are dropped from the longest section until it fits. A section that shows fewer items than it has ends with how many were left out and the call that lists them all, such as `(+12 more: list_issues(project='APP', blocked=true))`. Issue and plan counts stop at 100; `100+` means at least that many.
+Issue sections show up to 8 lines, plans up to 5, each kind of change up to 5, the triage section up to 3 plans and 3 modules, and titles are cut at 80 characters. If the whole response is still over 6,000 characters, lines are dropped from the longest section until it fits. A section that shows fewer items than it has ends with how many were left out and the call that lists them all, such as `(+12 more: list_issues(project='APP', blocked=true))`. Issue and plan counts stop at 100; `100+` means at least that many.
 
 ### `search`
 
@@ -581,6 +687,8 @@ An attachment matches on its filename or on the extracted text of a small text u
 In `fts` mode every word is a required prefix term. When no result in the requested scope contains every word, the search runs again with any word allowed, ranks those hits by relevance (or recency, with `sort=recent`), and opens with `No result contains every word; showing partial matches ranked by relevance.` (or `most recent first.`). Paging walks the same partial list. A one-word query and `literal` mode never fall back.
 
 A project you cannot see returns `No results found.`, the same as a project with no matches.
+
+With `sort=relevance` in `fts` mode, a project's turned-on [conventions page](/docs/concepts/pages#conventions-page) counts double, so it comes first when it covers the query about as well as anything else. An issue that matches the query much better still ranks above it.
 
 ### `get_activity`
 
@@ -619,14 +727,21 @@ Uploads share the REST limits: 10 MiB per file, and a type allowlist decided fro
 
 ### `upload_attachment`
 
-Uploads a file from base64 and returns its id and a Markdown snippet to embed: `![name](/api/attachments/12)` for images, `[name](/api/attachments/12)` otherwise.
+Uploads a file and returns its id and a Markdown snippet to embed: `![name](/api/attachments/12)` for images, `[name](/api/attachments/12)` otherwise, where `name` is the alt text when you give one and the filename otherwise. Image uploads record their pixel dimensions and a thumbnail, as web uploads do.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |
-| `filename` | `string` | Yes | File name, e.g. `crash-log.txt`. |
-| `content_base64` | `string` | Yes | The file, base64-encoded. At most 10 MiB decoded. |
+| `filename` | `string` | With `content_base64` or `size` | File name, e.g. `crash-log.txt`. With `path`, defaults to the file's own name. |
+| `content_base64` | `string` | One of these three | The file, base64-encoded. At most 10 MiB decoded. |
+| `path` | `string` | One of these three | A file on the agent's machine, absolute or relative to where `lific mcp` started. Stdio connections only. |
+| `size` | `integer` | One of these three | The file's size in bytes, with no content: returns a one-time upload URL instead. HTTP connections only. |
 | `entity` | `string` | No | Link the upload to this issue (`APP-42`) or page (`APP-DOC-3`, `DOC-3`). |
 | `comment_id` | `integer` | No | Link the upload to this comment instead. |
+| `alt_text` | `string` | No | What the file shows. Trimmed, at most 1000 characters. It becomes the snippet's link text instead of the filename. |
+
+Prefer `path` whenever the client launched `lific mcp`, the local server or either proxy: the process reads the file itself and sends the bytes, so the model never has to write out base64, which costs an output token per few bytes and can corrupt silently. Over HTTP MCP the server cannot see the agent's files, so a `path` sent there is refused with a pointer to the stdio proxy.
+
+Over HTTP MCP, pass `size` instead and the reply is an upload ticket: a URL that accepts one `PUT` of exactly that many bytes within 10 minutes, with a ready `curl` command. The URL is its own credential, so the `PUT` carries no token. Lific checks the link target when it issues the ticket and again when the bytes arrive, applies the same type check and size cap as any upload, attributes the file to the agent that asked, and answers with JSON holding the attachment id and its Markdown. A ticket that has been used or has expired answers 404, and a body of the wrong size is refused. Each user can hold 20 open tickets. The reply also carries the target in the shape of the experimental MCP files extension's `UploadTarget`. `content_base64` still works and suits files of a few kilobytes.
 
 Pass at most one of `entity` and `comment_id`. Linking to an issue or page takes `maintainer` in its project; linking to a comment takes `viewer`. An upload with no link stays unlinked, and a sweep deletes unlinked files after 24 hours, so embed the snippet in an issue, page or comment before then. Embedding it links it.
 
@@ -639,14 +754,15 @@ Reads one attachment.
 | `attachment_id` | `integer` | Yes | Attachment id, e.g. `12` for `/api/attachments/12`. |
 | `offset` | `integer` | No | Text only: zero-based first line. |
 | `limit` | `integer` | No | Text only: lines to return. Default 200, capped at 500. |
+| `full` | `boolean` | No | Images only: send the original instead of a scaled copy. |
 
-Text files are returned in line ranges. Use the returned offset to read the next range. PNG, JPEG, GIF and WebP are returned as MCP image content. Other files arrive as base64 resources over stdio, including remote and multi-instance proxies; clients can decode the blob to save the file. Direct HTTP MCP requests with a validated origin return an absolute download URL, using the configured public URL or an allowlisted `Host`. Without an origin, HTTP also returns the embedded resource. The download endpoint checks the caller's permission to read the attachment.
+Text files and SVG images are returned in line ranges. Use the returned offset to read the next range. SVG source comes with a line marking it as untrusted markup from an upload; browsers still only ever download SVG, because it can carry script. PNG, JPEG, GIF and WebP are returned as MCP image content. An image larger than 1600 px on its long edge or 1 MB comes back as a scaled copy no larger than either, WebP or JPEG, and the first line names both the original's size and dimensions and the copy's. The first line also carries the alt text when the image has one, so you can often decide from it whether you need to look. Model providers downscale large images anyway, so the copy loses nothing the model would see. `full: true` sends the original, and is refused for an original over 3.75 MB or 8000 px, the most a provider accepts inline. Other files come back as a `resource_link` to `attachment://{id}` for clients on MCP 2025-06-18 or later, which read the bytes with `resources/read` when they need them, behind the same permission check. Older clients get the file as an embedded base64 resource over stdio, including remote and multi-instance proxies; over direct HTTP with a validated origin they get an absolute download URL instead, using the configured public URL or an allowlisted `Host`, and without an origin the embedded resource. The download endpoint checks the caller's permission to read the attachment.
 
 Reading takes `viewer` in any project the attachment is linked into. An attachment linked nowhere has no project to check, so only its uploader or an administrator can read it.
 
 ### `list_attachments`
 
-Lists the attachments on one issue or page, or across a whole project. Each row gives the id, filename, type, size, uploader, creation time and the entities it is linked to. Links into projects you cannot see are left out.
+Lists the attachments on one issue or page, or across a whole project. Each row gives the id, filename, type, size (with pixel dimensions for images), uploader, creation time and the entities it is linked to, then `alt:` and the alt text when the file has one. Links into projects you cannot see are left out.
 
 | Name | Type | Required | Description |
 | --- | --- | --- | --- |

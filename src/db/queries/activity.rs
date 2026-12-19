@@ -107,6 +107,10 @@ pub fn normalize_since(input: &str) -> Result<String, LificError> {
 
 /// List activity newest-first. `limit` is clamped to 1..=200 (default 50).
 /// Fetches limit+1 rows internally to compute `has_more` without a COUNT.
+///
+/// Unfiltered, so test-only: every served feed goes through
+/// [`list_activity_for`] with the reader's [`ActivityAccess`] (LIF-583).
+#[cfg(test)]
 pub fn list_activity(
     conn: &Connection,
     scope: ActivityScope,
@@ -119,7 +123,9 @@ pub fn list_activity(
 /// [`list_activity`] with an optional cursor. With `since` (already passed
 /// through [`normalize_since`]) only entries strictly after it are returned,
 /// oldest-first, so a caller can page forward from where it left off. Without
-/// it the feed is newest-first, as it always was.
+/// it the feed is newest-first, as it always was. Unfiltered and test-only,
+/// like [`list_activity`].
+#[cfg(test)]
 pub fn list_activity_since(
     conn: &Connection,
     scope: ActivityScope,
@@ -127,6 +133,164 @@ pub fn list_activity_since(
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> Result<ActivityFeed, LificError> {
+    list_activity_for(
+        conn,
+        scope,
+        &ActivityAccess::default(),
+        since,
+        limit,
+        offset,
+    )
+}
+
+/// LIF-583: what one reader of the audit log may see.
+///
+/// A feed's scope (an issue, a page, a plan, a project) says nothing about
+/// where each of its rows came from: a plan in one project writes rows onto
+/// an issue it links in another, and a relation row names its target by
+/// identifier. Gating the scope is therefore not enough once a published
+/// project lets strangers read feeds; every row is checked against this.
+#[derive(Debug, Clone, Default)]
+pub struct ActivityAccess {
+    /// Projects whose rows the reader may see. `None` is every project.
+    pub readable: Option<HashSet<i64>>,
+    /// Projects whose roster rows (membership and repository bindings) the
+    /// reader may see: only the projects they belong to, published or not.
+    /// `None` is every project.
+    pub members_of: Option<HashSet<i64>>,
+}
+
+/// Audit rows that describe who belongs to a project or which checkouts are
+/// bound to it. Members only, like the member list and the bindings list.
+const ROSTER_ENTITIES: &str = "'member', 'repo_binding', 'repo_identity'";
+
+/// What a reader sees in place of an issue identifier in a project they
+/// cannot read.
+pub const HIDDEN_ISSUE: &str = "a private issue";
+
+fn id_list(ids: &HashSet<i64>) -> String {
+    ids.iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl ActivityAccess {
+    /// The extra `WHERE` terms, or `None` when nothing can be visible.
+    /// Project ids are integers from the database, so they are written into
+    /// the SQL directly rather than bound.
+    fn sql_filter(&self) -> Option<String> {
+        let mut filter = String::new();
+        if let Some(readable) = &self.readable {
+            if readable.is_empty() {
+                return None;
+            }
+            filter.push_str(&format!(" AND a.project_id IN ({})", id_list(readable)));
+        }
+        if let Some(members_of) = &self.members_of {
+            filter.push_str(&format!(" AND (a.entity_type NOT IN ({ROSTER_ENTITIES})"));
+            if !members_of.is_empty() {
+                filter.push_str(&format!(" OR a.project_id IN ({})", id_list(members_of)));
+            }
+            filter.push(')');
+        }
+        Some(filter)
+    }
+
+    /// Remove what a row says about projects the reader cannot read: issue
+    /// identifiers in relation, move, anchor and step-link values, and the
+    /// numeric issue or page a row is filed under.
+    fn redact(&self, conn: &Connection, activity: &mut Activity) -> Result<(), LificError> {
+        let Some(readable) = &self.readable else {
+            return Ok(());
+        };
+        let names_an_issue = matches!(activity.action.as_str(), "link" | "unlink")
+            || (activity.action == "update"
+                && matches!(
+                    (activity.entity_type.as_str(), activity.field.as_deref()),
+                    ("issue", Some("project"))
+                        | ("plan", Some("anchor_issue"))
+                        | ("plan_step", Some("issue"))
+                ));
+        if names_an_issue {
+            for value in [&mut activity.old_value, &mut activity.new_value] {
+                if let Some(identifier) = value.as_deref()
+                    && !issue_identifier_readable(conn, identifier, readable)?
+                {
+                    *value = Some(HIDDEN_ISSUE.to_string());
+                }
+            }
+        }
+        if let Some(issue_id) = activity.issue_id {
+            let project: Option<i64> = rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT project_id FROM issues WHERE id = ?1",
+                [issue_id],
+                |row| row.get(0),
+            ))?;
+            if !project.is_some_and(|project| readable.contains(&project)) {
+                activity.issue_id = None;
+            }
+        }
+        if let Some(page_id) = activity.page_id {
+            let project: Option<Option<i64>> =
+                rusqlite::OptionalExtension::optional(conn.query_row(
+                    "SELECT project_id FROM pages WHERE id = ?1",
+                    [page_id],
+                    |row| row.get(0),
+                ))?;
+            if !project
+                .flatten()
+                .is_some_and(|project| readable.contains(&project))
+            {
+                activity.page_id = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether an issue identifier recorded in the audit log names a project the
+/// reader can read. Decided by the project the identifier names, not by the
+/// issue it resolves to now: a moved issue's old identifier still names its
+/// old project. A prefix that names no current project (it was renamed or
+/// deleted) is treated as unreadable.
+fn issue_identifier_readable(
+    conn: &Connection,
+    identifier: &str,
+    readable: &HashSet<i64>,
+) -> Result<bool, LificError> {
+    let Some((prefix, number)) = identifier.rsplit_once('-') else {
+        return Ok(false);
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(false);
+    }
+    let project: Option<i64> = rusqlite::OptionalExtension::optional(conn.query_row(
+        "SELECT id FROM projects WHERE identifier = ?1",
+        [prefix],
+        |row| row.get(0),
+    ))?;
+    Ok(project.is_some_and(|project| readable.contains(&project)))
+}
+
+/// The activity feed for one reader: rows from projects they cannot
+/// read are left out, roster rows are left to members, and references into
+/// unreadable projects are redacted. Paging counts only the rows the reader
+/// sees.
+pub fn list_activity_for(
+    conn: &Connection,
+    scope: ActivityScope,
+    access: &ActivityAccess,
+    since: Option<&str>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<ActivityFeed, LificError> {
+    let Some(access_filter) = access.sql_filter() else {
+        return Ok(ActivityFeed {
+            items: Vec::new(),
+            has_more: false,
+        });
+    };
     let (limit, offset) = super::page_with(limit, offset, DEFAULT_LIMIT, MAX_LIMIT);
 
     // Scope params come first (?1, optionally ?2 for plans); limit/offset are
@@ -175,8 +339,9 @@ pub fn list_activity_since(
                 "a.ts ASC, a.id ASC",
             )
         }
-        None => (where_clause, "a.id DESC"),
+        None => (format!("({where_clause})"), "a.id DESC"),
     };
+    let where_clause = format!("{where_clause}{access_filter}");
 
     let n = sp.len();
     sp.push(Box::new(super::over_fetch(limit)));
@@ -187,9 +352,11 @@ pub fn list_activity_since(
                 COALESCE(a.imported_author, u.username), COALESCE(a.imported_author, u.display_name),
                 COALESCE(u.is_bot, 0), a.transport, a.entity_type, a.entity_id,
                 a.entity_label, a.project_id, a.issue_id, a.page_id,
-                a.action, a.field, a.old_value, a.new_value
+                a.action, a.field, a.old_value, a.new_value,
+                CASE WHEN a.imported_author IS NULL THEN o.username END
          FROM audit_log a
          LEFT JOIN users u ON u.id = a.actor_user_id
+         LEFT JOIN users o ON o.id = u.owner_id
          WHERE {where_clause}
          ORDER BY {order}
          LIMIT ?{} OFFSET ?{}",
@@ -200,7 +367,10 @@ pub fn list_activity_since(
     let refs: Vec<&dyn rusqlite::types::ToSql> = sp.iter().map(|p| p.as_ref()).collect();
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(refs.as_slice(), row_to_activity)?;
-    let items: Vec<Activity> = rows.collect::<Result<Vec<_>, _>>()?;
+    let mut items: Vec<Activity> = rows.collect::<Result<Vec<_>, _>>()?;
+    for activity in &mut items {
+        access.redact(conn, activity)?;
+    }
 
     // ActivityFeed is the serialized shape the REST feed and the web UI read;
     // the split itself is the shared one (LIF-388).
@@ -224,9 +394,11 @@ pub fn actor_stats(
                 (SELECT t.transport FROM audit_log t
                  WHERE t.project_id = a.project_id
                    AND t.actor_user_id IS a.actor_user_id
-                 GROUP BY t.transport ORDER BY COUNT(*) DESC LIMIT 1) AS top_transport
+                 GROUP BY t.transport ORDER BY COUNT(*) DESC LIMIT 1) AS top_transport,
+                o.username
          FROM audit_log a
          LEFT JOIN users u ON u.id = a.actor_user_id
+         LEFT JOIN users o ON o.id = u.owner_id
          WHERE a.project_id = ?1
          GROUP BY a.actor_user_id
          ORDER BY actions DESC",
@@ -237,6 +409,7 @@ pub fn actor_stats(
             username: row.get(1)?,
             display_name: row.get(2)?,
             is_bot: row.get::<_, i64>(3)? != 0,
+            owner_username: row.get(7)?,
             actions: row.get(4)?,
             last_ts: row.get(5)?,
             top_transport: row.get(6)?,
@@ -254,6 +427,7 @@ fn row_to_activity(row: &rusqlite::Row<'_>) -> Result<Activity, rusqlite::Error>
         actor_username: row.get(3)?,
         actor_display_name: row.get(4)?,
         actor_is_bot: row.get::<_, i64>(5)? != 0,
+        actor_owner_username: row.get(17)?,
         transport: row.get(6)?,
         entity_type: row.get(7)?,
         entity_id: row.get(8)?,
@@ -326,6 +500,7 @@ mod tests {
             let first = queries::create_project(
                 &conn,
                 &CreateProject {
+                    conventions: None,
                     name: "First".into(),
                     identifier: "FIRST".into(),
                     description: String::new(),
@@ -337,6 +512,7 @@ mod tests {
             let second = queries::create_project(
                 &conn,
                 &CreateProject {
+                    conventions: None,
                     name: "Second".into(),
                     identifier: "SECND".into(),
                     description: String::new(),
@@ -615,10 +791,116 @@ mod tests {
             .items;
         let edit = feed
             .iter()
-            .find(|a| a.field.as_deref() == Some("content"))
+            .find(|a| a.field.as_deref() == Some("content_diff"))
             .unwrap();
         assert_eq!(edit.entity_label.as_deref(), Some("AUD-DOC-1"));
-        assert_eq!(edit.new_value.as_deref(), Some("# new content"));
+        assert_eq!(edit.old_value, None);
+        assert_eq!(
+            edit.new_value.as_deref(),
+            Some("@@ -0,0 +1 @@\n+# new content\n\\ No newline at end of file\n")
+        );
+    }
+
+    /// LIF-486: an edit to a long page stores the changed hunk, not both
+    /// bodies, and leaves no full-content row behind.
+    #[test]
+    fn page_content_edits_are_stored_as_line_diffs() {
+        let (pool, pid) = seeded();
+        let conn = pool.write().unwrap();
+        let body: String = (1..=500)
+            .map(|n| format!("paragraph {n}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let page = queries::create_page(
+            &conn,
+            &CreatePage {
+                project_id: Some(pid),
+                title: "Long".into(),
+                content: body,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (round, line) in [(1, "paragraph 10\n"), (2, "paragraph 400\n")] {
+            let current = queries::get_page(&conn, page.id).unwrap().content;
+            queries::update_page(
+                &conn,
+                page.id,
+                &UpdatePage {
+                    content: Some(current.replace(line, &format!("edited {round}\n"))),
+                    title: Some(format!("Long {round}")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let full: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM audit_log WHERE entity_type = 'page' AND field = 'content'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(full, 0);
+        drop(conn);
+
+        let conn = pool.read().unwrap();
+        let feed = list_activity(&conn, ActivityScope::Page(page.id), None, None)
+            .unwrap()
+            .items;
+        let diffs: Vec<&str> = feed
+            .iter()
+            .filter(|a| a.field.as_deref() == Some("content_diff"))
+            .map(|a| a.new_value.as_deref().unwrap())
+            .collect();
+        assert_eq!(diffs.len(), 2);
+        // Newest first.
+        assert!(diffs[0].contains("-paragraph 400\n+edited 2\n"));
+        assert!(diffs[1].contains("-paragraph 10\n+edited 1\n"));
+        assert!(diffs.iter().all(|diff| diff.len() < 300), "{diffs:?}");
+        // Other fields in the same write keep their plain old/new shape.
+        let title = feed
+            .iter()
+            .find(|a| a.field.as_deref() == Some("title"))
+            .unwrap();
+        assert_eq!(title.old_value.as_deref(), Some("Long 1"));
+        assert_eq!(title.new_value.as_deref(), Some("Long 2"));
+    }
+
+    /// A writer that bypasses `update_page` (raw SQL) is still audited, in
+    /// the full-content shape the readers keep supporting.
+    #[test]
+    fn a_raw_sql_content_update_keeps_the_full_values() {
+        let (pool, pid) = seeded();
+        let conn = pool.write().unwrap();
+        let page = queries::create_page(
+            &conn,
+            &CreatePage {
+                project_id: Some(pid),
+                title: "Raw".into(),
+                content: "before".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE pages SET content = 'after' WHERE id = ?1",
+            [page.id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = pool.read().unwrap();
+        let feed = list_activity(&conn, ActivityScope::Page(page.id), None, None)
+            .unwrap()
+            .items;
+        let edit = feed
+            .iter()
+            .find(|a| a.field.as_deref() == Some("content"))
+            .unwrap();
+        assert_eq!(edit.old_value.as_deref(), Some("before"));
+        assert_eq!(edit.new_value.as_deref(), Some("after"));
     }
 
     // ── Attribution ──────────────────────────────────────
@@ -824,6 +1106,67 @@ mod tests {
         assert_eq!(stats[1].top_transport, "web");
         assert_eq!(stats[2].actor_user_id, None, "system bucket last");
         assert_eq!(stats[2].top_transport, "system");
+    }
+
+    /// GitHub #122: two people's agents share the display name "Claude Code";
+    /// the feed and the actor rollup carry each one's owner to tell them
+    /// apart, and keep the raw account names as they were.
+    #[test]
+    fn same_named_agents_carry_their_owners() {
+        let (pool, pid) = seeded();
+        let conn = pool.write().unwrap();
+        let issue = queries::create_issue(&conn, &new_issue(pid, "Shared")).unwrap();
+        let mut agents = Vec::new();
+        for owner in ["alice", "bob"] {
+            let owner_id = seed_user(&conn, owner, false);
+            let bot =
+                queries::users::ensure_bot(&conn, owner_id, "claude-code", "Claude Code").unwrap();
+            crate::actor::stamp(
+                &conn,
+                &ActorCtx {
+                    user_id: Some(bot.id),
+                    transport: Transport::Api,
+                },
+            );
+            queries::comments::create_comment(
+                &conn,
+                queries::comments::CommentParent::Issue(issue.id),
+                bot.id,
+                &format!("from {owner}"),
+            )
+            .unwrap();
+            agents.push(bot.id);
+        }
+        drop(conn);
+
+        let feed = issue_feed(&pool, issue.id);
+        for (bot_id, owner, bot_username) in [
+            (agents[0], "alice", "claude-code-alice"),
+            (agents[1], "bob", "claude-code-bob"),
+        ] {
+            let row = feed
+                .iter()
+                .find(|a| a.entity_type == "comment" && a.actor_user_id == Some(bot_id))
+                .expect("agent comment in feed");
+            assert_eq!(row.actor_display_name.as_deref(), Some("Claude Code"));
+            assert_eq!(row.actor_username.as_deref(), Some(bot_username));
+            assert_eq!(row.actor_owner_username.as_deref(), Some(owner));
+        }
+        let system = feed.iter().find(|a| a.actor_user_id.is_none()).unwrap();
+        assert_eq!(
+            system.actor_owner_username, None,
+            "no owner without an agent"
+        );
+
+        let conn = pool.read().unwrap();
+        let stats = actor_stats(&conn, pid).unwrap();
+        let owners: Vec<_> = stats
+            .iter()
+            .filter(|s| s.is_bot)
+            .map(|s| s.owner_username.as_deref())
+            .collect();
+        assert_eq!(owners.len(), 2, "{stats:#?}");
+        assert!(owners.contains(&Some("alice")) && owners.contains(&Some("bob")));
     }
 }
 

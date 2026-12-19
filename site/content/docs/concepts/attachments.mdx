@@ -10,7 +10,7 @@ An attachment is a file uploaded to Lific, such as a screenshot, a log or a repr
 | Interface | How |
 | --- | --- |
 | Web UI | Paste, drop or pick a file in any editor or comment box, take a photo, or record a voice note. The editor inserts the reference for you. |
-| MCP | `upload_attachment` with the file base64-encoded. It returns the Markdown to embed. |
+| MCP | `upload_attachment` with a local `path` over stdio, a `size` over HTTP for a one-time upload URL, or the file base64-encoded. It returns the Markdown to embed. |
 | REST | `POST /api/attachments` as a multipart form. |
 
 A file can be up to 10 MiB, and each account can upload 30 files per 10 minutes. Any signed-in user can upload. An upload can also be linked to an issue, page or comment in the same request, which takes `maintainer` on the project for an issue or page, and `viewer` for a comment.
@@ -27,6 +27,12 @@ Lific decides a file's type from its contents, not from its name or the type the
 Anything else is refused.
 
 Legacy HWP is the one type the bytes cannot settle alone: its file signature is shared with other Office-era formats, so Lific also requires the name to end in `.hwp`. HWP files are always downloaded, never shown in the browser. The newer HWPX format is a ZIP file and is accepted as one.
+
+### Importing an image URL
+
+Paste a single HTTP or HTTPS URL ending in `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` into an editor or comment box. Query strings are supported. **Import as attachment** asks the server to download the image and replaces the URL with attachment Markdown. **Keep URL** or Escape leaves the plain text in place. The offer also disappears when you edit or move the caret away from the URL. Modified Enter shortcuts keep their usual behavior. Nothing is fetched until you accept.
+
+Imports use the same upload size limit, account rate limit and linking permissions as file uploads. Only public hosts are allowed. Redirects are refused, so paste the final image URL. The fetch has a ten-second deadline, including DNS lookup, and checks the image's contents. A failed import keeps the URL and shows the reason with a retry button. If you remove or change the URL during a successful import, a notice explains that the image was imported without inserting it. SVG URLs stay as plain text because SVG attachments are download-only.
 
 ### Annotating a screenshot
 
@@ -48,9 +54,29 @@ A reference is only linked if the person saving uploaded that attachment, is an 
 
 The same attachment can be linked from several places, for instance when a screenshot is quoted into a second comment.
 
+## Image size
+
+An attached image renders at its preview size, at most 480 pixels wide and never wider than the column. To change that, end the alt text with a pipe and a width in pixels:
+
+```markdown
+![Login dialog|240](/api/attachments/12)
+```
+
+The number is a ceiling between 16 and 4096: a smaller image keeps its own size. A width over 480 loads the original instead of the preview, so `|960` lets a dense screenshot fill the column. The width applies in issues, pages and comments, signed in or not. Other Markdown renderers, and exports, show an ordinary image whose alt text ends in `|240`. In a table cell, escape the pipe as `\|`, as with any pipe in a cell.
+
+An image on a line of its own with a Markdown title shows the title as a caption underneath, wrapped to the image's width:
+
+```markdown
+![Login dialog|480](/api/attachments/12 "The error after a wrong password")
+```
+
+An image with text beside it in the same paragraph keeps its title as a tooltip.
+
+Two or more images with nothing else in their paragraph render side by side as equal-height tiles that wrap on narrow screens; widths are ignored there. Dropping several images at once inserts them this way, on consecutive lines with a blank line between them and any text.
+
 ## Who can read an attachment
 
-A linked attachment can be read by anyone who can read a project it is linked into. An attachment that is not linked anywhere yet can be read only by its uploader and administrators. [Public projects](/docs/public-projects) serve the attachments linked from their published content.
+A linked attachment can be read by anyone who can read a project it is linked into. An attachment that is not linked anywhere yet can be read only by its uploader and administrators. Everyone can read the attachments linked into a [published project](/docs/public-projects).
 
 Browsers display PNG, JPEG, GIF and WebP images and play audio and video in place. Every other type, SVG included, is sent as a download, and every attachment response is sandboxed so it cannot run scripts on the Lific site.
 
@@ -60,7 +86,7 @@ A PNG, JPEG, GIF or WebP image whose longer side is over 480 pixels gets a 480-p
 
 `GET /api/attachments/{id}/preview` shows what is inside a ZIP (file names and sizes) or a SQLite database (tables and row counts), up to 200 entries, without extracting or running anything from the file.
 
-Search finds attachments by filename, and by the contents of plain-text files up to 512 KiB. Attachments that are not linked anywhere are never returned. Over MCP, `get_attachment` returns a text file in pages of lines and an image as something a multimodal agent can look at.
+Search finds attachments by filename, and by the contents of plain-text files up to 512 KiB. Attachments that are not linked anywhere are never returned. Over MCP, `get_attachment` returns a text file or an SVG's source in pages of lines, and an image as something a multimodal agent can look at, as a scaled copy when the original is over 1600 px or 1 MB. See [`get_attachment`](/docs/mcp/tools#get_attachment) for other types.
 
 An attachment has optional alt text for screen readers, set with `PATCH /api/attachments/{id}` by anyone who could delete it.
 

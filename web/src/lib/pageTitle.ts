@@ -54,12 +54,10 @@ export const PAGE_TITLE_CONTEXT = "lific:title";
 // page degrades to the bare app name.
 
 export interface RouteTitleInput {
-  type: "auth" | "public" | "public-redirect" | "app" | "loading" | "not-found";
+  type: "auth" | "app" | "loading" | "not-found";
   page?: string;
   project?: string;
   identifier?: string;
-  /** The `public` wrapper carries the page it shows. */
-  inner?: RouteTitleInput;
 }
 
 const SECTION_LABELS: Record<string, string> = {
@@ -68,16 +66,15 @@ const SECTION_LABELS: Record<string, string> = {
   graph: "Graph",
   pages: "Pages",
   files: "Files",
+  conventions: "Conventions",
   plans: "Plans",
   modules: "Modules",
   activity: "Activity",
   insights: "Insights",
 };
 
-/** Title for a parsed route. Public routes resolve to their inner page so
- *  a stranger's tab reads the same as a signed-in maintainer's. */
+/** Title for a parsed route. */
 export function routePageTitle(p: RouteTitleInput): string {
-  if (p.type === "public" && p.inner) return routePageTitle(p.inner);
   if (p.type === "auth") {
     return pageTitle(p.page === "login" ? "Sign in" : "Create account");
   }
@@ -88,6 +85,12 @@ export function routePageTitle(p: RouteTitleInput): string {
   switch (p.page) {
     case "home":
       return pageTitle("Home");
+    case "inbox":
+      return pageTitle("Inbox");
+    case "assigned":
+      return pageTitle("Assigned to me");
+    case "agents":
+      return pageTitle("Agent activity");
     case "settings":
       return pageTitle("Settings");
     case "instance-settings":
@@ -96,6 +99,8 @@ export function routePageTitle(p: RouteTitleInput): string {
       return pageTitle("New project");
     case "project-import":
       return pageTitle("Import project");
+    case "project-overview":
+      return pageTitle("Overview", project);
     case "project-settings":
       return pageTitle("Settings", project);
     case "issue-new":

@@ -1,13 +1,12 @@
 import type { BrowserContext, Page, Route } from "playwright";
 
-/** Calls the REST API from inside the page, with the session's token. */
+/** Calls the REST API from inside the page, on the session cookie. */
 async function api(page: Page, path: string, body?: unknown): Promise<any> {
   return page.evaluate(
     async ([path, body]) => {
       const res = await fetch(`/api${path}`, {
         method: body === undefined ? "GET" : "POST",
         headers: {
-          Authorization: `Bearer ${localStorage.getItem("lific_token")}`,
           "Content-Type": "application/json",
         },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -73,7 +72,7 @@ async function holdFirst(page: Page, url: string | RegExp) {
 
 async function openAddRelation(page: Page, kind: string) {
   await page.getByRole("button", { name: "Add relation" }).click();
-  await page.locator(".issue-meta-relations").getByRole("button", { name: kind, exact: true }).click();
+  await page.locator(".issue-meta-relations").getByRole("menuitem", { name: kind, exact: true }).click();
 }
 
 export async function checkRelationEditing(context: BrowserContext, base: string) {

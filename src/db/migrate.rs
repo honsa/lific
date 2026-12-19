@@ -291,7 +291,107 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "archived projects",
         include_str!("../../migrations/059_archived_projects.sql"),
     ),
+    (
+        60,
+        "unescape legacy entities",
+        include_str!("../../migrations/060_unescape_legacy_entities.sql"),
+    ),
+    (
+        61,
+        "plan steps resolve on cancel",
+        include_str!("../../migrations/061_plan_steps_resolve_on_cancel.sql"),
+    ),
+    (
+        62,
+        "plans auto complete",
+        include_str!("../../migrations/062_plans_auto_complete.sql"),
+    ),
+    (
+        63,
+        "page audit diffs",
+        include_str!("../../migrations/063_page_audit_diffs.sql"),
+    ),
+    (
+        64,
+        "issue aliases",
+        include_str!("../../migrations/064_issue_aliases.sql"),
+    ),
+    (
+        65,
+        "briefing cursors",
+        include_str!("../../migrations/065_briefing_cursors.sql"),
+    ),
+    (
+        66,
+        "stale active days",
+        include_str!("../../migrations/066_stale_active_days.sql"),
+    ),
+    (
+        67,
+        "stale active reset days",
+        include_str!("../../migrations/067_stale_active_reset_days.sql"),
+    ),
+    (
+        68,
+        "agent reads",
+        include_str!("../../migrations/068_agent_reads.sql"),
+    ),
+    (
+        69,
+        "upload tickets",
+        include_str!("../../migrations/069_upload_tickets.sql"),
+    ),
+    (
+        70,
+        "enforce project roles",
+        include_str!("../../migrations/070_enforce_project_roles.sql"),
+    ),
+    (
+        71,
+        "number high water",
+        include_str!("../../migrations/071_number_high_water.sql"),
+    ),
+    (
+        72,
+        "decision comments",
+        include_str!("../../migrations/072_decision_comments.sql"),
+    ),
+    (
+        73,
+        "op keys",
+        include_str!("../../migrations/073_op_keys.sql"),
+    ),
+    (
+        74,
+        "issue claims",
+        include_str!("../../migrations/074_issue_claims.sql"),
+    ),
+    (
+        75,
+        "project conventions",
+        include_str!("../../migrations/075_project_conventions.sql"),
+    ),
+    (
+        77,
+        "database identity",
+        include_str!("../../migrations/077_database_identity.sql"),
+    ),
+    (
+        78,
+        "project folders",
+        include_str!("../../migrations/078_project_folders.sql"),
+    ),
+    (
+        79,
+        "webhook subscriptions and deliveries",
+        include_str!("../../migrations/079_webhooks.sql"),
+    ),
 ];
+
+/// The migration whose data step runs in Rust: it rewrites stored page
+/// content edits into line diffs (`page_audit::compact`), which SQL alone
+/// cannot compute.
+const PAGE_AUDIT_DIFF_MIGRATION: i64 = 63;
 
 /// Migrations that rebuild a table other tables reference by foreign key.
 ///
@@ -319,7 +419,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
 /// before its savepoint releases, and `run_inner` repeats the check
 /// batch-wide before commit to cover every other migration that ran while
 /// enforcement was off.
-const FK_REBUILD_MIGRATIONS: &[i64] = &[39, 43, 50, 57];
+const FK_REBUILD_MIGRATIONS: &[i64] = &[39, 43, 50, 57, 72];
 
 /// Highest migration version this binary knows how to apply. Used by
 /// `lific dump`/`restore` (LIF-266) to stamp and gate archives on schema
@@ -473,7 +573,7 @@ fn run_inner(conn: &Connection, fk_off: bool) -> Result<(), crate::error::LificE
             info!(version, name, "applying migration");
             let sp = format!("migrate_v{version}");
             crate::db::queries::savepoint(conn, &sp, || {
-                let triggers = if version == 50 {
+                let triggers = if matches!(version, 50 | 72) {
                     suspend_triggers(conn)?
                 } else {
                     Vec::new()
@@ -481,6 +581,10 @@ fn run_inner(conn: &Connection, fk_off: bool) -> Result<(), crate::error::LificE
                 conn.execute_batch(sql)?;
                 for sql in triggers {
                     conn.execute_batch(&sql)?;
+                }
+                if version == PAGE_AUDIT_DIFF_MIGRATION {
+                    let rewritten = crate::db::page_audit::compact(conn, None, 0)?;
+                    info!(rewritten, "page content audit rows stored as diffs");
                 }
                 // A rebuild migration ran with enforcement off (see `run`);
                 // check it here so an orphaning bug rolls back just this
@@ -605,6 +709,100 @@ pub(crate) fn suspend_triggers(conn: &Connection) -> Result<Vec<String>, crate::
     Ok(triggers.into_iter().map(|(_, sql)| sql).collect())
 }
 
+/// Bring `conn` to the state a real instance is in just before migration
+/// `stop`: every earlier migration applied and stamped, as an older Lific left
+/// it. Upgrade tests build their fixtures on top of this.
+#[cfg(test)]
+pub(crate) fn apply_up_to(conn: &Connection, stop: i64) {
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    conn.execute_batch(
+        "CREATE TABLE _migrations (
+            version    INTEGER PRIMARY KEY,
+            name       TEXT NOT NULL,
+            applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );",
+    )
+    .unwrap();
+    // A table-rebuild migration needs the same two connection pragmas the
+    // real runner sets around it (see `FK_REBUILD_MIGRATIONS`); without
+    // them the rebuild fails outright, so a fixture that stops past one
+    // has to reproduce them.
+    let rebuilds = FK_REBUILD_MIGRATIONS.iter().any(|version| *version < stop);
+    if rebuilds {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             PRAGMA legacy_alter_table = ON;",
+        )
+        .unwrap();
+    }
+    for &(version, name, sql) in MIGRATIONS {
+        if version >= stop {
+            break;
+        }
+        let triggers = if matches!(version, 50 | 72) {
+            suspend_triggers(conn).unwrap()
+        } else {
+            Vec::new()
+        };
+        conn.execute_batch(sql)
+            .unwrap_or_else(|e| panic!("migration {version} ({name}): {e}"));
+        for sql in triggers {
+            conn.execute_batch(&sql).unwrap();
+        }
+        if version == PAGE_AUDIT_DIFF_MIGRATION {
+            crate::db::page_audit::compact(conn, None, 0).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO _migrations (version, name) VALUES (?1, ?2)",
+            rusqlite::params![version, name],
+        )
+        .unwrap();
+    }
+    if rebuilds {
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA legacy_alter_table = OFF;",
+        )
+        .unwrap();
+    }
+}
+
+/// The pre-3.0 shape migration 070 upgrades: two projects, a lead with no
+/// membership row, someone who wrote issues, a commenter, a connected
+/// tool whose work counts for its owner, an outsider, a deactivated user
+/// and an admin. `enforced` is the old `authz_enforced` value.
+#[cfg(test)]
+pub(crate) fn seed_pre_enforcement_instance(conn: &Connection, enforced: bool) {
+    conn.execute(
+        "INSERT INTO instance_settings (id, allow_signup, authz_enforced) VALUES (1, 0, ?1)",
+        [enforced],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO users (id, username, email, password_hash, display_name, is_admin, is_bot, owner_id, is_active)
+         VALUES (1, 'admin',     'admin@t.local',  'x', 'Admin',  1, 0, NULL, 1),
+                (2, 'lead',      'lead@t.local',   'x', 'Lead',   0, 0, NULL, 1),
+                (3, 'author',    'author@t.local', 'x', 'Author', 0, 0, NULL, 1),
+                (4, 'talker',    'talk@t.local',   'x', 'Talker', 0, 0, NULL, 1),
+                (5, 'owner',     'owner@t.local',  'x', 'Owner',  0, 0, NULL, 1),
+                (6, 'tool-owner','tool@t.local',   'x', 'Tool',   0, 1, 5,    1),
+                (7, 'outsider',  'out@t.local',    'x', 'Out',    0, 0, NULL, 1),
+                (8, 'gone',      'gone@t.local',   'x', 'Gone',   0, 0, NULL, 0),
+                (9, 'watcher',   'watch@t.local',  'x', 'Watch',  0, 0, NULL, 1);
+         INSERT INTO projects (id, name, identifier, lead_user_id)
+         VALUES (10, 'Legacy', 'LEG', 2), (11, 'Other', 'OTH', NULL);
+         INSERT INTO project_members (project_id, user_id, role) VALUES (10, 9, 'viewer');
+         INSERT INTO issues (id, project_id, sequence, title) VALUES (100, 10, 1, 'Old work');
+         INSERT INTO comments (issue_id, user_id, content) VALUES (100, 4, 'a remark');
+         INSERT INTO audit_log (actor_user_id, transport, entity_type, entity_id, project_id, action)
+         VALUES (3, 'web', 'issue', 100, 10, 'create'),
+                (6, 'mcp', 'page', 1, 10, 'create'),
+                (9, 'web', 'issue', 100, 10, 'update'),
+                (1, 'web', 'issue', 100, 11, 'create');",
+    )
+    .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,54 +813,7 @@ mod tests {
     /// the only way to exercise an upgrade path's data handling.
     pub(super) fn migrated_up_to(stop: i64) -> Connection {
         let conn = Connection::open_in_memory().expect("in-memory db");
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        conn.execute_batch(
-            "CREATE TABLE _migrations (
-                version    INTEGER PRIMARY KEY,
-                name       TEXT NOT NULL,
-                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );",
-        )
-        .unwrap();
-        // A table-rebuild migration needs the same two connection pragmas the
-        // real runner sets around it (see `FK_REBUILD_MIGRATIONS`); without
-        // them the rebuild fails outright, so a fixture that stops past one
-        // has to reproduce them.
-        let rebuilds = FK_REBUILD_MIGRATIONS.iter().any(|version| *version < stop);
-        if rebuilds {
-            conn.execute_batch(
-                "PRAGMA foreign_keys = OFF;
-                 PRAGMA legacy_alter_table = ON;",
-            )
-            .unwrap();
-        }
-        for &(version, name, sql) in MIGRATIONS {
-            if version >= stop {
-                break;
-            }
-            let triggers = if version == 50 {
-                suspend_triggers(&conn).unwrap()
-            } else {
-                Vec::new()
-            };
-            conn.execute_batch(sql)
-                .unwrap_or_else(|e| panic!("migration {version} ({name}): {e}"));
-            for sql in triggers {
-                conn.execute_batch(&sql).unwrap();
-            }
-            conn.execute(
-                "INSERT INTO _migrations (version, name) VALUES (?1, ?2)",
-                rusqlite::params![version, name],
-            )
-            .unwrap();
-        }
-        if rebuilds {
-            conn.execute_batch(
-                "PRAGMA foreign_keys = ON;
-                 PRAGMA legacy_alter_table = OFF;",
-            )
-            .unwrap();
-        }
+        super::apply_up_to(&conn, stop);
         conn
     }
 
@@ -673,6 +824,122 @@ mod tests {
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         run(&conn).expect("initial migration");
         conn
+    }
+
+    fn roles(conn: &Connection) -> Vec<(i64, i64, String)> {
+        let mut stmt = conn
+            .prepare("SELECT project_id, user_id, role FROM project_members ORDER BY 1, 2")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn losses(conn: &Connection) -> Vec<(i64, i64)> {
+        let mut stmt = conn
+            .prepare("SELECT user_id, project_id FROM authz_upgrade_losses ORDER BY 1, 2")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+        conn.query_row(
+            "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            [table, column],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    #[test]
+    fn legacy_upgrade_seeds_roles_from_evidence_and_records_who_lost_access() {
+        let conn = migrated_up_to(70);
+        super::seed_pre_enforcement_instance(&conn, false);
+        run(&conn).unwrap();
+
+        assert!(!has_column(&conn, "instance_settings", "authz_enforced"));
+        let lead = |u: i64| (10, u, "lead".to_string());
+        let maintainer = |u: i64| (10, u, "maintainer".to_string());
+        assert_eq!(
+            roles(&conn),
+            vec![
+                lead(2),
+                maintainer(3),
+                maintainer(4),
+                // The tool's page counts for its owner; the tool needs no row.
+                maintainer(5),
+                // An explicit role someone chose is left alone.
+                (10, 9, "viewer".to_string()),
+            ]
+        );
+        // The outsider loses both projects; everyone else loses the project
+        // they never wrote in. Admins, tools and deactivated users are absent.
+        assert_eq!(
+            losses(&conn),
+            vec![
+                (2, 11),
+                (3, 11),
+                (4, 11),
+                (5, 11),
+                (7, 10),
+                (7, 11),
+                (9, 11)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_upgrade_of_a_lead_with_a_lesser_row_makes_them_lead() {
+        let conn = migrated_up_to(70);
+        super::seed_pre_enforcement_instance(&conn, false);
+        conn.execute(
+            "INSERT INTO project_members (project_id, user_id, role) VALUES (10, 2, 'viewer')",
+            [],
+        )
+        .unwrap();
+        run(&conn).unwrap();
+        assert!(roles(&conn).contains(&(10, 2, "lead".to_string())));
+    }
+
+    #[test]
+    fn an_instance_that_already_enforced_roles_upgrades_untouched() {
+        let conn = migrated_up_to(70);
+        super::seed_pre_enforcement_instance(&conn, true);
+        run(&conn).unwrap();
+
+        assert!(!has_column(&conn, "instance_settings", "authz_enforced"));
+        assert_eq!(roles(&conn), vec![(10, 9, "viewer".to_string())]);
+        assert!(losses(&conn).is_empty());
+    }
+
+    #[test]
+    fn number_high_water_upgrade_seeds_tombstones_aliases_and_each_scope() {
+        let conn = migrated_up_to(71);
+        conn.execute_batch(
+            "INSERT INTO projects(id, name, identifier) VALUES (1, 'One', 'ONE'), (2, 'Empty', 'EMPTY');
+             INSERT INTO issues(id, project_id, sequence, title) VALUES (1, 1, 3, 'Last issue');
+             INSERT INTO issue_aliases(project_id, sequence, issue_id, seq) VALUES (1, 8, 1, 1);
+             INSERT INTO pages(project_id, sequence, title) VALUES (1, 5, 'Last page'), (NULL, 7, 'Workspace');
+             INSERT INTO plans(project_id, sequence, title) VALUES (1, 6, 'Last plan');
+             UPDATE issues SET deleted_at = '2000-01-01';
+             UPDATE pages SET deleted_at = '2000-01-01';",
+        ).unwrap();
+        run(&conn).unwrap();
+        crate::db::queries::trash::purge_tombstones(&conn, 30).unwrap();
+        conn.execute("DELETE FROM plans", []).unwrap();
+        use crate::db::queries::number_sequences::{Entity, next};
+        assert_eq!(next(&conn, Some(1), Entity::Issue).unwrap(), 9);
+        assert_eq!(next(&conn, Some(1), Entity::Page).unwrap(), 6);
+        assert_eq!(next(&conn, Some(1), Entity::Plan).unwrap(), 7);
+        assert_eq!(next(&conn, None, Entity::Page).unwrap(), 8);
+        assert_eq!(next(&conn, Some(2), Entity::Issue).unwrap(), 1);
+        run(&conn).unwrap();
+        assert_eq!(next(&conn, Some(1), Entity::Issue).unwrap(), 10);
     }
 
     #[test]
@@ -706,6 +973,64 @@ mod tests {
             !indexed_revoked,
             "indexed keys remain eligible for migration"
         );
+    }
+
+    #[test]
+    fn project_folders_upgrade_keeps_folders_above_loose_projects() {
+        let conn = migrated_up_to(77);
+        conn.execute_batch(
+            "INSERT INTO users(id,username,email,password_hash) VALUES
+                (1,'alice','alice@test','hash'), (2,'bob','bob@test','hash');
+             INSERT INTO projects(id,name,identifier,sort_order) VALUES
+                (1,'One','ONE',0), (2,'Two','TWO',1), (3,'Three','THREE',2);
+             INSERT INTO project_groups(id,user_id,name,sort_order) VALUES
+                (10,1,'Work',0), (11,1,'Side',1), (12,2,'Bobs',3),
+                (20,2,'Late',2), (21,2,'Early',0), (22,2,'Middle',1);
+             INSERT INTO project_group_items(group_id,project_id) VALUES (10,3), (10,2);
+             INSERT INTO user_project_order(user_id,project_id,sort_order) VALUES
+                (1,3,0), (1,2,1), (1,1,2);",
+        )
+        .unwrap();
+        run(&conn).unwrap();
+        use crate::db::models::SidebarItem::{Folder, Project};
+        use crate::db::queries::project_groups::layout;
+        let alice = layout(&conn, 1, &None).unwrap();
+        assert_eq!(
+            alice.root,
+            [Folder { id: 10 }, Folder { id: 11 }, Project { id: 1 }]
+        );
+        assert_eq!(
+            alice.groups[0].items,
+            [Project { id: 3 }, Project { id: 2 }]
+        );
+        assert!(alice.groups.iter().all(|g| g.parent_id.is_none()));
+        let bob = layout(&conn, 2, &None).unwrap();
+        // Rank order differs from id order: the shift must keep rank order.
+        assert_eq!(
+            bob.root,
+            [
+                Folder { id: 21 },
+                Folder { id: 22 },
+                Folder { id: 20 },
+                Folder { id: 12 },
+                Project { id: 1 },
+                Project { id: 2 },
+                Project { id: 3 }
+            ]
+        );
+        // A deleted parent drops its children to the top level, never with it.
+        conn.execute("UPDATE project_groups SET parent_id = 10 WHERE id = 11", [])
+            .unwrap();
+        conn.execute("DELETE FROM project_groups WHERE id = 10", [])
+            .unwrap();
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM project_groups WHERE id = 11 AND parent_id IS NULL"
+            ),
+            1
+        );
+        assert!(!has_fk_violations(&conn).unwrap());
     }
 
     #[test]
@@ -877,6 +1202,70 @@ mod tests {
             )
             .is_err(),
             "the CHECK constraint must reject an unknown kind"
+        );
+    }
+
+    #[test]
+    fn decision_migration_preserves_history_mentions_search_and_sync() {
+        let conn = migrated_up_to(72);
+        conn.execute_batch(
+            "INSERT INTO users(id,username,email,password_hash) VALUES(1,'owner','owner@test','hash');
+             INSERT INTO projects(id,name,identifier) VALUES(1,'Before','BEF');
+             INSERT INTO issues(id,project_id,sequence,title) VALUES(1,1,1,'Issue');
+             INSERT INTO comments(id,issue_id,user_id,content,kind) VALUES
+               (1,1,1,'Existing searchable decision','comment'),
+               (2,1,1,'Tests pass','verification');
+             INSERT INTO comment_mentions(comment_id,user_id) VALUES(1,1);
+             INSERT INTO comments(id,issue_id,user_id,content) VALUES(90,1,1,'Gone');
+             DELETE FROM comments WHERE id=90;",
+        ).unwrap();
+        let seq = count(&conn, "SELECT seq FROM comments WHERE id=1");
+        let audit = count(&conn, "SELECT count(*) FROM audit_log");
+        // Later migrations add triggers of their own, so check that every
+        // trigger the rebuild suspended came back rather than the total.
+        let trigger_names = |conn: &Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let triggers = trigger_names(&conn);
+        run(&conn).unwrap();
+        assert_eq!(count(&conn, "SELECT seq FROM comments WHERE id=1"), seq);
+        assert_eq!(count(&conn, "SELECT count(*) FROM audit_log"), audit);
+        assert_eq!(count(&conn, "SELECT count(*) FROM comment_mentions"), 1);
+        let after = trigger_names(&conn);
+        let missing: Vec<_> = triggers.iter().filter(|t| !after.contains(t)).collect();
+        assert!(missing.is_empty(), "triggers lost: {missing:?}");
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM comments WHERE kind='verification'"
+            ),
+            1
+        );
+        conn.execute(
+            "INSERT INTO comments(issue_id,user_id,content,kind) VALUES(1,1,'Chosen','decision')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 91);
+        assert!(count(&conn, "SELECT seq FROM comments WHERE id=91") > seq);
+        assert!(count(&conn, "SELECT count(*) FROM audit_log") > audit);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT count(*) FROM search_index WHERE entity_type='comment' AND body='Chosen'"
+            ),
+            1
+        );
+        assert_eq!(count(&conn, "PRAGMA foreign_keys"), 1);
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM pragma_foreign_key_check"),
+            0
         );
     }
 
@@ -2035,5 +2424,297 @@ mod page_revisions_tests {
         assert_eq!(after[0], (seq, "before".to_string()));
         assert_eq!(after[1].1, "after");
         assert!(seq < after[1].0 && after[1].0 <= now);
+    }
+}
+
+#[cfg(test)]
+mod unescape_entities_tests {
+    use super::run;
+    use super::tests::migrated_up_to;
+    use rusqlite::Connection;
+
+    fn names(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut statement = conn.prepare(sql).unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn seeded() -> Connection {
+        let conn = migrated_up_to(60);
+        conn.execute_batch(
+            "INSERT INTO projects(id,name,identifier) VALUES (1,'P','UNE'), (2,'Q','UNQ');
+             INSERT INTO modules(id,project_id,name) VALUES
+                 (1,1,'Wallpaper &amp; Polish'),
+                 (2,1,'Plain'),
+                 (3,1,'Infra &amp; Ops'),
+                 (4,1,'infra & ops'),
+                 (5,2,'Infra &amp; Ops');
+             INSERT INTO folders(id,project_id,name) VALUES (1,1,'Specs &amp; Notes');
+             INSERT INTO labels(id,project_id,name) VALUES
+                 (1,1,'Q&amp;A'), (2,1,'R&amp;D'), (3,1,'r&d');
+             INSERT INTO issues(id,project_id,sequence,title,module_id) VALUES
+                 (1,1,1,'Fix &quot;quotes&quot; &amp; it&#39;s &lt;b&gt;',1),
+                 (2,1,2,'Leaks &amp;amp; and &amp;lt; in output',NULL),
+                 (3,1,3,'Sprite & Position; untouched',NULL);
+             INSERT INTO pages(id,project_id,sequence,title,content) VALUES
+                 (1,1,1,'Each&lt;T&gt; it&#x27;s','body');",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// LIF-476: names and titles stored escaped by old clients decode once,
+    /// so a lookup by the real name finds them.
+    #[test]
+    fn unescape_migration_decodes_names_and_titles_one_level() {
+        let conn = seeded();
+        run(&conn).unwrap();
+
+        assert_eq!(
+            names(&conn, "SELECT name FROM modules ORDER BY id"),
+            [
+                "Wallpaper & Polish",
+                "Plain",
+                "Infra &amp; Ops",
+                "infra & ops",
+                "Infra & Ops"
+            ],
+            "a decoded name that collides in its project keeps the stored spelling"
+        );
+        assert_eq!(names(&conn, "SELECT name FROM folders"), ["Specs & Notes"]);
+        assert_eq!(
+            names(&conn, "SELECT name FROM labels ORDER BY id"),
+            ["Q&A", "R&amp;D", "r&d"]
+        );
+        assert_eq!(
+            names(&conn, "SELECT title FROM issues ORDER BY id"),
+            [
+                "Fix \"quotes\" & it's <b>",
+                "Leaks &amp; and &lt; in output",
+                "Sprite & Position; untouched"
+            ]
+        );
+        assert_eq!(names(&conn, "SELECT title FROM pages"), ["Each<T> it's"]);
+
+        let module =
+            crate::db::queries::resolve_module_name(&conn, 1, "Wallpaper & Polish").unwrap();
+        assert_eq!(module, 1);
+        assert_eq!(
+            names(
+                &conn,
+                "SELECT title FROM search_index WHERE entity_type = 'page'"
+            ),
+            ["Each<T> it's"],
+            "search indexes the decoded title"
+        );
+    }
+
+    #[test]
+    fn unescape_migration_leaves_unchanged_rows_unwritten() {
+        let conn = seeded();
+        // Inserted with an explicit timestamp: an UPDATE would be overwritten
+        // by the updated_at triggers.
+        conn.execute_batch(
+            "INSERT INTO modules(id,project_id,name,updated_at) VALUES
+                 (6,1,'Tom & Jerry; Co','2000-01-01 00:00:00'),
+                 (7,1,'Infra &amp; Ops two','2000-01-01 00:00:00');",
+        )
+        .unwrap();
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        let untouched_seq = count("SELECT seq FROM issues WHERE id = 3");
+        let audit_before = count("SELECT count(*) FROM audit_log");
+
+        run(&conn).unwrap();
+
+        assert_eq!(
+            names(&conn, "SELECT updated_at FROM modules WHERE id = 6"),
+            ["2000-01-01 00:00:00"],
+            "a name with no entity is not rewritten"
+        );
+        assert_ne!(
+            names(&conn, "SELECT updated_at FROM modules WHERE id = 7"),
+            ["2000-01-01 00:00:00"],
+            "a decoded name is"
+        );
+        assert_eq!(count("SELECT seq FROM issues WHERE id = 3"), untouched_seq);
+        // Three modules, one folder, two issue titles and one page title
+        // record an update; labels have no update audit trigger.
+        assert_eq!(count("SELECT count(*) FROM audit_log") - audit_before, 7);
+    }
+}
+
+#[cfg(test)]
+mod plan_step_resolution_tests {
+    use super::run;
+    use super::tests::migrated_up_to;
+
+    fn step_done(conn: &rusqlite::Connection, id: i64) -> i64 {
+        conn.query_row("SELECT done FROM plan_steps WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    /// LIF-485: steps already mirroring a cancelled issue are resolved by the
+    /// upgrade, but only in active plans, and the backfill is audited.
+    #[test]
+    fn upgrade_resolves_steps_of_cancelled_issues_in_active_plans() {
+        let conn = migrated_up_to(61);
+        conn.execute_batch(
+            "INSERT INTO projects(id,name,identifier) VALUES (1,'P','PSR');
+             INSERT INTO issues(id,project_id,sequence,title,status) VALUES
+                 (1,1,1,'dropped','cancelled'),
+                 (2,1,2,'open','todo');
+             INSERT INTO plans(id,project_id,sequence,title,status) VALUES
+                 (1,1,1,'live','active'),
+                 (2,1,2,'frozen','archived');
+             INSERT INTO plan_steps(id,plan_id,title,issue_id) VALUES
+                 (1,1,'cancelled mirror',1),
+                 (2,1,'open mirror',2),
+                 (3,2,'frozen mirror',1);",
+        )
+        .unwrap();
+
+        run(&conn).unwrap();
+
+        assert_eq!(step_done(&conn, 1), 1, "cancelled mirror is resolved");
+        assert_eq!(step_done(&conn, 2), 0, "open mirror is untouched");
+        assert_eq!(step_done(&conn, 3), 0, "archived plans stay frozen");
+        let audited: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM audit_log
+                  WHERE entity_type = 'plan_step' AND entity_id = 1
+                    AND action = 'auto-complete' AND issue_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(audited, 1);
+    }
+}
+
+#[cfg(test)]
+mod plan_auto_complete_tests {
+    use super::run;
+    use super::tests::migrated_up_to;
+
+    /// LIF-493: active plans that are already fully resolved complete on
+    /// upgrade, audited; plans with an open step, no steps, or a frozen
+    /// status keep their status.
+    #[test]
+    fn upgrade_completes_fully_resolved_active_plans() {
+        let conn = migrated_up_to(62);
+        conn.execute_batch(
+            "INSERT INTO projects(id,name,identifier) VALUES (1,'P','PAC');
+             INSERT INTO plans(id,project_id,sequence,title,status) VALUES
+                 (1,1,1,'finished','active'),
+                 (2,1,2,'open step','active'),
+                 (3,1,3,'stepless','active'),
+                 (4,1,4,'archived','archived');
+             INSERT INTO plan_steps(plan_id,title,done) VALUES
+                 (1,'a',1), (1,'b',1),
+                 (2,'a',1), (2,'b',0),
+                 (4,'a',1);",
+        )
+        .unwrap();
+
+        run(&conn).unwrap();
+
+        let status = |id: i64| -> String {
+            conn.query_row("SELECT status FROM plans WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(status(1), "done");
+        assert_eq!(status(2), "active");
+        assert_eq!(status(3), "active");
+        assert_eq!(status(4), "archived");
+        let audited: Vec<i64> = conn
+            .prepare(
+                "SELECT entity_id FROM audit_log
+                  WHERE entity_type = 'plan' AND action = 'auto-complete'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(audited, [1]);
+    }
+}
+
+#[cfg(test)]
+mod page_audit_diff_tests {
+    use super::run;
+    use super::tests::migrated_up_to;
+
+    /// LIF-486: existing full-content page edits are rewritten into diffs on
+    /// upgrade; every other audit row, title edits on the same page included,
+    /// is left exactly as it was.
+    #[test]
+    fn upgrade_rewrites_stored_page_content_edits_into_diffs() {
+        let conn = migrated_up_to(super::PAGE_AUDIT_DIFF_MIGRATION);
+        let body: String = (1..=200)
+            .map(|n| format!("line {n}\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        conn.execute_batch("INSERT INTO projects(id,name,identifier) VALUES (1,'P','PAD');")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO pages(id,project_id,sequence,title,content) VALUES (1,1,1,'Doc',?1)",
+            [&body],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE pages SET content = ?1, title = 'Doc 2' WHERE id = 1",
+            [body.replace("line 100\n", "line one hundred\n")],
+        )
+        .unwrap();
+        let full_size: i64 = conn
+            .query_row(
+                "SELECT length(old_value) + length(new_value) FROM audit_log WHERE field = 'content'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(full_size > 2 * 1500);
+        let untouched =
+            |conn: &rusqlite::Connection| -> Vec<(i64, String, Option<String>, Option<String>)> {
+                conn.prepare(
+                    "SELECT id, action || ':' || COALESCE(field, ''), old_value, new_value
+                 FROM audit_log WHERE COALESCE(field, '') NOT IN ('content', 'content_diff')
+                 ORDER BY id",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+            };
+        let others = untouched(&conn);
+        assert!(others.iter().any(|(_, kind, _, _)| kind == "update:title"));
+
+        run(&conn).unwrap();
+
+        let (field, old, new): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT field, old_value, new_value FROM audit_log
+                 WHERE entity_type = 'page' AND action = 'update'
+                   AND field IN ('content', 'content_diff')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(field, "content_diff");
+        assert_eq!(old, None);
+        assert!(new.contains("-line 100\n+line one hundred\n"), "{new}");
+        assert!((new.len() as i64) < full_size / 10, "{new}");
+        assert_eq!(untouched(&conn), others);
     }
 }

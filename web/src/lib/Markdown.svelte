@@ -23,17 +23,16 @@
   import { PanelRight, ExternalLink } from "lucide-svelte";
   import { linkMentionsInText, type MentionUser } from "./mentions"; // LIF-263
   import { attachmentThumbnailUrl, attachmentUrl } from "./api"; // LIF-418
-  import { inPublicScope } from "./publicScope"; // LIF-471
-  import { normalizeEscapedNewlines, setTaskChecked, taskStates } from "./taskList"; // LIF-502
-  import { toast } from "./toast/toast.svelte";
-  import { tick } from "svelte";
+  import { isSignedOut } from "./signedOut"; // LIF-583
+  import { THUMBNAIL_EDGE, withImageParagraphs, withImageWidths } from "./imageSize";
 
-  // LIF-471: in public scope an <img> may only point at this instance's own
-  // attachments. Registered once (hooks are global to DOMPurify) and inert
-  // outside public scope. An image with no `src` renders as its alt text.
+  // LIF-471: for a signed-out reader an <img> may only point at this
+  // instance's own attachments. Registered once (hooks are global to
+  // DOMPurify) and inert for a signed-in reader. An image with no `src`
+  // renders as its alt text.
   const PUBLIC_IMG_SRC_RE = /^\/api\/attachments\/\d+\/?$/;
   DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
-    if (!inPublicScope()) return;
+    if (!isSignedOut()) return;
     if (data.attrName !== "src") return;
     // `<input type="image" src>` fetches too; task-list checkboxes need the
     // element, so only the attribute goes.
@@ -43,6 +42,7 @@
     }
   });
   import AttachmentView from "./attachments/viewers/AttachmentView.svelte"; // LIF-418
+  import ImageLightbox, { type LightboxImage } from "./attachments/ImageLightbox.svelte";
 
   let {
     content,
@@ -56,18 +56,11 @@
     // `activeBudget` below). Callers that render several bodies which must
     // share one aggregate cap (Comments) pass one in and own its lifetime.
     mermaidBudget = undefined,
-    // LIF-502: opt-in. When set, task-list checkboxes render enabled and a
-    // click calls this with the body rewritten so only that item's marker
-    // changed. Resolve false (or throw) when the save did not land; the
-    // checkboxes then snap back to `content`. Left unset (comments, previews,
-    // public views, read-only users), checkboxes stay disabled as before.
-    onTaskToggle = undefined,
   }: {
     content: string;
     class?: string;
     mentions?: MentionUser[];
     mermaidBudget?: MermaidBudget | undefined;
-    onTaskToggle?: ((next: string) => Promise<boolean | void> | boolean | void) | undefined;
   } = $props();
 
   // Lowercased username → display name, for chip rendering.
@@ -206,35 +199,18 @@
   const X_SVG =
     '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
 
-  // LIF-502: interactive task checkboxes. marked emits one `checkbox` call
-  // per task item in render order, which is the same order taskList.ts
-  // counts in, so the counter below is the item's index in the source.
-  // `data-task` carries a per-instance nonce with the index: a body can
-  // contain its own raw `<input type="checkbox">`, and without the nonce it
-  // could pose as a task item and redirect a click to a different line.
-  const taskNonce = Array.from(crypto.getRandomValues(new Uint32Array(2)), (n) =>
-    n.toString(36),
-  ).join("");
-  let taskCounter = 0;
-  let tasksInteractive = false;
-  const origCheckbox = renderer.checkbox.bind(renderer);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  renderer.checkbox = function (token: any): string {
-    const index = taskCounter++;
-    if (!tasksInteractive) return origCheckbox(token);
-    return `<input ${token.checked ? 'checked="" ' : ""}type="checkbox" class="task-toggle" data-task="${taskNonce}:${index}"> `;
-  };
-
-  // Only the signed-in renderer of an editable body opts in; public scope
-  // never does, whatever a caller passes.
-  let taskToggleEnabled = $derived(!!onTaskToggle && !inPublicScope());
+  // `![alt|320](url)` renders at most 320 px wide, and a lone image with a
+  // title renders as a captioned figure (see imageSize.ts).
+  renderer.image = withImageWidths(renderer.image.bind(renderer));
+  renderer.paragraph = withImageParagraphs(
+    renderer.paragraph.bind(renderer),
+    () => renderer.parser,
+  );
 
   // Normalize literal \n sequences left over from the escaped-newline bug (LIF-10).
-  let normalized = $derived(normalizeEscapedNewlines(content));
+  let normalized = $derived(content.replace(/\\n/g, "\n"));
 
   let rendered = $derived.by(() => {
-    taskCounter = 0;
-    tasksInteractive = taskToggleEnabled;
     return marked.parse(normalized, { breaks: true, gfm: true, renderer }) as string;
   });
 
@@ -275,10 +251,10 @@
   // their class + data-* attributes, GFM tables, task-list checkboxes, and the
   // LIF-262 attachment img/chip markup).
   //
-  // LIF-471: on a public page the reader has no relationship with whoever
-  // wrote the body, so a body must not be able to make their browser fetch
-  // from a host the author chose (a tracking pixel: IP, user agent, reading
-  // time). Everything that can fetch on its own is dropped in public scope:
+  // LIF-471: a signed-out reader has no relationship with whoever wrote the
+  // body, so a body must not be able to make their browser fetch from a host
+  // the author chose (a tracking pixel: IP, user agent, reading time).
+  // Everything that can fetch on its own is dropped while signed out:
   // media elements, embeds, stylesheets, inline styles, `srcset`/`poster`,
   // and any `<img>` whose source is not one of this instance's attachments.
   // Links the reader chooses to click survive. The signed-in renderer keeps
@@ -297,10 +273,8 @@
       // Keep the data-mermaid / data-lang / data-issue-ident / data-mention
       // hooks the post-render effects (and mention chips) read, plus
       // data-attachment (chip decoration) and the download attr on
-      // attachment chips (LIF-262), and data-task on interactive task
-      // checkboxes (LIF-502).
+      // attachment chips (LIF-262).
       ADD_ATTR: [
-        "data-task",
         "data-mermaid",
         "data-lang",
         "data-issue-ident",
@@ -308,7 +282,7 @@
         "data-attachment",
         "download",
       ],
-      ...(inPublicScope()
+      ...(isSignedOut()
         ? { FORBID_TAGS: PUBLIC_FORBID_TAGS, FORBID_ATTR: PUBLIC_FORBID_ATTR }
         : {}),
     })
@@ -400,7 +374,7 @@
     for (const link of Array.from(links)) {
       link.dataset.hoverDecorated = "true";
       const ident = link.dataset.issueIdent as string;
-      link.addEventListener("mouseenter", () => scheduleHoverShow(link, ident));
+      link.addEventListener("pointerenter", (e) => { if (e.pointerType !== "touch") scheduleHoverShow(link, ident); });
       link.addEventListener("mouseleave", scheduleHoverHide);
       link.addEventListener("focus", () => scheduleHoverShow(link, ident));
       link.addEventListener("blur", scheduleHoverHide);
@@ -536,8 +510,8 @@
             // LIF-471: a diagram can carry `<image href>` nodes, which are
             // a fetch the author chose. The body sanitizer never sees this
             // SVG (it is produced after sanitization), so it gets the same
-            // public-scope rule here: no external fetches from a body.
-            if (!inPublicScope()) return out;
+            // signed-out rule here: no external fetches from a body.
+            if (!isSignedOut()) return out;
             return {
               svg: DOMPurify.sanitize(out.svg, {
                 USE_PROFILES: { svg: true, svgFilters: true },
@@ -593,8 +567,18 @@
 
   // Lightbox: clicking an inline attachment image opens it full-size in an
   // overlay. State lives here so the overlay can render at the component root.
-  let lightboxSrc = $state<string | null>(null);
-  let lightboxAlt = $state("");
+  // The lightbox steps through every attachment image in this body.
+  let lightboxImages = $state<LightboxImage[] | null>(null);
+  let lightboxStart = $state(0);
+
+  function openLightbox(root: HTMLElement, clicked: HTMLImageElement) {
+    const imgs = Array.from(root.querySelectorAll<HTMLImageElement>("img.attachment-image"));
+    lightboxImages = imgs.map((img) => ({
+      src: attachmentUrl(Number(img.dataset.attachmentId)),
+      alt: img.getAttribute("alt") ?? "",
+    }));
+    lightboxStart = Math.max(0, imgs.indexOf(clicked));
+  }
 
   // Decorate inline attachment images (cap width, click-to-lightbox) and
   // rewrite non-image chips with a file icon + human size + download action.
@@ -617,31 +601,46 @@
       "img:not([data-attachment-decorated])",
     );
     for (const img of Array.from(imgs)) {
+      // A width (from `![alt|320](url)`) is a ceiling, not a size: a smaller
+      // image keeps its natural width instead of being stretched up to it.
+      // In a row of images the grid sizes every tile, so a width is ignored.
+      const width = img.closest(".md-image-row") ? 0 : Number(img.getAttribute("width"));
+      if (width > 0) {
+        img.style.width = "auto";
+        img.style.maxWidth = `min(100%, ${width}px)`;
+        // A percentage cap does not shrink a fit-content figure, so its
+        // caption would size to the natural image; cap the figure too.
+        const figure = img.parentElement;
+        if (figure?.matches("figure.md-figure")) figure.style.maxWidth = img.style.maxWidth;
+      }
       const authored = img.getAttribute("src") ?? "";
       const match = authored.match(ATTACHMENT_SRC_RE);
       if (!match) {
-        // LIF-471: an image hosted elsewhere loads for a public reader too,
-        // but must not tell its host which page they came from.
-        if (inPublicScope()) img.referrerPolicy = "no-referrer";
+        // LIF-471: an image hosted elsewhere loads for a signed-out reader
+        // too, but must not tell its host which page they came from.
+        if (isSignedOut()) img.referrerPolicy = "no-referrer";
         continue;
       }
-      // The body says `/api/attachments/N`; the URL that actually loads it
-      // depends on which surface this page is reading from (LIF-471).
+      // The body says `/api/attachments/N`; load it through the shared URL
+      // builder so every viewer agrees on the address.
       const src = attachmentUrl(Number(match[1]));
       img.dataset.attachmentDecorated = "true";
       img.classList.add("attachment-image");
       img.loading = "lazy";
       img.style.cursor = "zoom-in";
-      img.addEventListener("click", () => {
-        lightboxSrc = src;
-        lightboxAlt = img.getAttribute("alt") ?? "";
-      });
+      img.dataset.attachmentId = match[1];
+      img.addEventListener("click", () => openLightbox(root, img));
       img.addEventListener("error", () => {
         if (img.dataset.attachmentFullSrc === "true") return;
         img.dataset.attachmentFullSrc = "true";
         img.src = src;
       });
-      img.src = attachmentThumbnailUrl(Number(match[1]));
+      if (width > THUMBNAIL_EDGE) {
+        img.dataset.attachmentFullSrc = "true";
+        img.src = src;
+      } else {
+        img.src = attachmentThumbnailUrl(Number(match[1]));
+      }
     }
 
     // LIF-418: attachment links become real viewers. decorateAttachmentLinks
@@ -695,89 +694,9 @@
     };
   });
 
-  // ── LIF-502: toggling task items ─────────────────────────
-  //
-  // Clicks are queued and saved one at a time, each against the `content`
-  // current when its turn comes (the caller has replaced it with the saved
-  // body by then), so a quick second click is never computed from a body the
-  // first save already superseded. Each entry records the state the user
-  // asked for rather than "flip", which makes a replay idempotent. A failed
-  // save drops whatever is still queued: the caller has reloaded or reported
-  // an error, and indexes recorded against the old body may no longer mean
-  // the same items.
-  let taskQueue: { index: number; checked: boolean }[] = [];
-  let taskDraining = false;
-
-  /** Put every task checkbox back to what `content` says. */
-  function syncTaskInputs() {
-    const root = containerEl;
-    if (!root) return;
-    const states = taskStates(content);
-    for (const input of root.querySelectorAll<HTMLInputElement>("input.task-toggle[data-task]")) {
-      const index = Number(input.dataset.task?.split(":")[1]);
-      if (index in states) input.checked = states[index];
-    }
-  }
-
-  async function drainTaskQueue() {
-    if (taskDraining) return;
-    taskDraining = true;
-    try {
-      while (taskQueue.length > 0) {
-        const op = taskQueue.shift()!;
-        const save = onTaskToggle;
-        if (!save || !taskToggleEnabled) {
-          taskQueue = [];
-          break;
-        }
-        const next = setTaskChecked(content, op.index, op.checked);
-        if (next === null) {
-          taskQueue = [];
-          toast("Couldn't find that checklist item in the text. Edit the body to change it.", {
-            kind: "error",
-          });
-          break;
-        }
-        if (next === content) continue;
-        let ok: boolean;
-        try {
-          ok = (await save(next)) !== false;
-        } catch {
-          ok = false;
-        }
-        if (!ok) {
-          taskQueue = [];
-          break;
-        }
-      }
-    } finally {
-      taskDraining = false;
-      // Let a new `content` reach the DOM, then make sure no checkbox is left
-      // showing a state that never saved.
-      await tick();
-      syncTaskInputs();
-      if (taskQueue.length > 0) void drainTaskQueue();
-    }
-  }
-
-  function handleTaskChange(e: Event) {
-    const input = e.target;
-    if (!(input instanceof HTMLInputElement) || input.type !== "checkbox") return;
-    const [nonce, raw] = (input.dataset.task ?? "").split(":");
-    if (nonce !== taskNonce) return;
-    if (!taskToggleEnabled) {
-      input.checked = !input.checked;
-      return;
-    }
-    taskQueue.push({ index: Number(raw), checked: input.checked });
-    void drainTaskQueue();
-  }
 </script>
 
-<!-- `change` bubbles up from the task checkboxes in the raw {@html} markup;
-     the checkboxes themselves are native inputs, focusable and toggled with
-     Space, so the container needs no keyboard handling of its own. -->
-<div class="prose {className}" bind:this={containerEl} onchange={handleTaskChange}>
+<div class="prose {className}" bind:this={containerEl}>
   {@html html}
 </div>
 
@@ -790,28 +709,13 @@
   />
 {/if}
 
-{#if lightboxSrc}
-  <!-- LIF-262: click-to-lightbox for inline attachment images. Backdrop
-       click or Escape closes it. -->
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="attachment-lightbox"
-    onclick={() => (lightboxSrc = null)}
-    role="dialog"
-    aria-modal="true"
-    aria-label="Image preview"
-    tabindex="-1"
-  >
-    <img src={lightboxSrc} alt={lightboxAlt} class="attachment-lightbox__img" />
-  </div>
+{#if lightboxImages}
+  <ImageLightbox
+    images={lightboxImages}
+    start={lightboxStart}
+    onClose={() => (lightboxImages = null)}
+  />
 {/if}
-
-<svelte:window
-  onkeydown={(e) => {
-    if (e.key === "Escape" && lightboxSrc) lightboxSrc = null;
-  }}
-/>
 
 <style>
   /* LIF-262: attachment rendering. The nodes come from raw {@html}, so these
@@ -828,8 +732,48 @@
     border: 1px solid var(--border);
     transition: filter 0.15s var(--ease-out-expo);
   }
-  :global(.prose img.attachment-image:hover) {
-    filter: brightness(0.96);
+  /* A lone titled image: the caption sits under it and wraps to its width. */
+  :global(.prose figure.md-figure) {
+    width: fit-content;
+    max-width: 100%;
+    margin: 0.75rem 0;
+  }
+  :global(.prose figure.md-figure > img) {
+    display: block;
+  }
+  /* Zero width with a full minimum: the caption never widens the figure
+     past its image, and wraps at the image's edge instead. */
+  :global(.prose figure.md-figure > figcaption) {
+    width: 0;
+    min-width: 100%;
+    padding-top: 0.375rem;
+    color: var(--text-muted);
+    font-size: var(--text-caption);
+    line-height: 1.4;
+  }
+  /* Two or more images alone in a paragraph: equal-height tiles in a grid
+     that wraps on narrow screens. Each tile still opens the lightbox. */
+  :global(.prose .md-image-row) {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr));
+    gap: 0.5rem;
+    margin: 0.75rem 0;
+  }
+  :global(.prose .md-image-row img) {
+    display: block;
+    width: 100%;
+    height: 10rem;
+    max-height: none;
+    object-fit: cover;
+  }
+  :global(.prose .md-image-row figure.md-figure) {
+    width: auto;
+    margin: 0;
+  }
+  @media (hover: hover) {
+    :global(.prose img.attachment-image:hover) {
+      filter: brightness(0.96);
+    }
   }
 
   /* Non-image download chip. Reads as a compact pill with a file icon,
@@ -853,9 +797,11 @@
       border-color 0.15s var(--ease-out-expo),
       background 0.15s var(--ease-out-expo);
   }
-  :global(.prose a.attachment-chip:hover) {
-    border-color: var(--accent);
-    background: var(--surface);
+  @media (hover: hover) {
+    :global(.prose a.attachment-chip:hover) {
+      border-color: var(--accent);
+      background: var(--surface);
+    }
   }
   :global(.prose a.attachment-chip .attachment-chip__icon),
   :global(.prose a.attachment-chip .attachment-chip__dl) {
@@ -870,8 +816,10 @@
     white-space: nowrap;
     min-width: 0;
   }
-  :global(.prose a.attachment-chip:hover .attachment-chip__dl) {
-    color: var(--accent);
+  @media (hover: hover) {
+    :global(.prose a.attachment-chip:hover .attachment-chip__dl) {
+      color: var(--accent);
+    }
   }
 
   /* LIF-418: the span an AttachmentView is mounted into. Block-level so a
@@ -881,42 +829,7 @@
     display: block;
   }
 
-  /* LIF-502: a task checkbox the reader can tick. */
-  :global(.prose input.task-toggle) {
-    cursor: pointer;
-  }
-
-  /* Lightbox overlay for inline images. */
-  .attachment-lightbox {
-    position: fixed;
-    inset: 0;
-    z-index: 1200;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 2rem;
-    background: rgba(0, 0, 0, 0.78);
-    cursor: zoom-out;
-    animation: attachment-fade 0.12s var(--ease-out-expo);
-  }
-  .attachment-lightbox__img {
-    max-width: 100%;
-    max-height: 100%;
-    border-radius: 0.5rem;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
-  }
-  @keyframes attachment-fade {
-    from {
-      opacity: 0;
-    }
-    to {
-      opacity: 1;
-    }
-  }
   @media (prefers-reduced-motion: reduce) {
-    .attachment-lightbox {
-      animation: none;
-    }
     :global(.prose img.attachment-image),
     :global(.prose a.attachment-chip) {
       transition: none;

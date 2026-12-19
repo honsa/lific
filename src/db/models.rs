@@ -1,5 +1,21 @@
 use serde::{Deserialize, Serialize};
 
+/// Display a connected agent alongside its owner when the username isn't
+/// otherwise visible. Keep the stored display name usable for editing.
+pub(crate) fn owned_name<'a>(name: &'a str, owner: Option<&str>) -> std::borrow::Cow<'a, str> {
+    match owner {
+        Some(owner) => {
+            let mark = if owner.ends_with(['s', 'S']) {
+                "'"
+            } else {
+                "'s"
+            };
+            format!("{owner}{mark} {name}").into()
+        }
+        None => name.into(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub id: i64,
@@ -38,6 +54,10 @@ pub struct CreateProject {
     pub description: String,
     pub emoji: Option<String>,
     pub lead_user_id: Option<i64>,
+    /// LIF-524: start the project with a conventions page holding this
+    /// template. `None` creates no page; the transports default to `Empty`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conventions: Option<crate::conventions::Template>,
 }
 
 /// LIF-374: `Serialize` is what the HTTP CLI backend sends as the request
@@ -74,27 +94,69 @@ pub struct UpdateProject {
     pub is_public: Option<bool>,
 }
 
-/// A user's named group of projects in the sidebar. `project_ids` is derived,
-/// populated by `queries::project_groups::list_groups`; it is not a column.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One entry in the sidebar tree: a folder or a project, by id.
+/// Serialized as `{"kind": "folder", "id": 3}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SidebarItem {
+    Folder { id: i64 },
+    Project { id: i64 },
+}
+
+/// A user's sidebar folder (stored as a project group). `project_ids`,
+/// `items` and `depth` are derived by `queries::project_groups`, not columns:
+/// `items` lists the folder's subfolders and visible projects in sidebar
+/// order, `project_ids` the projects among them in the same order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectGroup {
     pub id: i64,
     pub user_id: i64,
     pub name: String,
+    pub parent_id: Option<i64>,
     pub sort_order: i64,
     pub project_ids: Vec<i64>,
+    pub items: Vec<SidebarItem>,
+    /// 1 for a top-level folder.
+    pub depth: usize,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// The caller's whole sidebar tree: the top level in order, and every folder
+/// (depth-first) with its own ordered contents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidebarLayout {
+    pub root: Vec<SidebarItem>,
+    pub groups: Vec<ProjectGroup>,
+    pub max_depth: usize,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CreateProjectGroup {
     pub name: String,
+    /// The folder to create it in; absent or null for the top level.
+    #[serde(default)]
+    pub parent_id: Option<i64>,
+    /// Move this project or folder into the new folder in the same write.
+    #[serde(default)]
+    pub contains: Option<SidebarItem>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct UpdateProjectGroup {
     pub name: Option<String>,
+}
+
+/// `PUT /api/project-groups/move` body: put `item` inside `parent_id` (null
+/// for the top level), directly before `before`, or last when `before` is
+/// absent.
+#[derive(Debug, Deserialize)]
+pub struct MoveSidebarItem {
+    pub item: SidebarItem,
+    #[serde(default)]
+    pub parent_id: Option<i64>,
+    #[serde(default)]
+    pub before: Option<SidebarItem>,
 }
 
 /// `PUT /api/project-groups/assign` body. `group_id: None` takes the project
@@ -315,6 +377,61 @@ pub struct Issue {
     /// and for issues marked for any human.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assignees: Vec<IssueAssignee>,
+    /// LIF-525: who holds the issue right now. Only a claim that has not
+    /// expired is read; an expired one is the same as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<IssueClaim>,
+}
+
+/// LIF-525: a live claim on an issue. The holder is an account plus, when
+/// the claim came from one MCP session or process, that worker's id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueClaim {
+    pub user_id: i64,
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// GitHub #122: the username of the person who owns the holder, when the
+    /// holder is an agent with an owner. Display only, so two agents with the
+    /// same display name read as "alice's Claude Code" and "bob's Claude Code".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_username: Option<String>,
+    /// `None`: the claim is tied to the account alone, so any session of
+    /// that account holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    /// UTC, `YYYY-MM-DD HH:MM:SS`. Kept across re-claims by the same holder.
+    pub claimed_at: String,
+    /// UTC, `YYYY-MM-DD HH:MM:SS`. Each re-claim moves it.
+    pub expires_at: String,
+}
+
+/// LIF-525: who is asking, for claims. The account that authenticated (a
+/// bot key is the bot, not its owner) and the worker id of the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claimant {
+    pub user_id: i64,
+    pub worker: Option<String>,
+}
+
+impl IssueClaim {
+    /// Whether `claimant` holds this claim: the same account, and the same
+    /// worker unless the claim is tied to the account alone.
+    pub fn held_by(&self, claimant: &Claimant) -> bool {
+        self.user_id == claimant.user_id
+            && (self.worker.is_none() || self.worker == claimant.worker)
+    }
+
+    /// `@user (worker w) until 2026-11-26 15:04 UTC`.
+    pub fn describe(&self) -> String {
+        let mut text = format!("@{}", self.username);
+        if let Some(worker) = &self.worker {
+            text.push_str(&format!(" (worker {worker})"));
+        }
+        let until = self.expires_at.get(..16).unwrap_or(&self.expires_at);
+        text.push_str(&format!(" until {until} UTC"));
+        text
+    }
 }
 
 /// LIF-147: one named assignee. Always a human account.
@@ -499,7 +616,8 @@ pub struct ListIssuesQuery {
     pub updated_since: Option<String>,
     /// Exclusive upper bound on `updated_at`.
     pub updated_until: Option<String>,
-    /// Sort column: sort_order (default), sequence, created, updated, priority.
+    /// Sort column: sort_order (default), sequence, created, updated, priority,
+    /// target_date.
     /// Whitelisted in `list_issues` — never interpolated raw.
     pub order_by: Option<String>,
     /// Sort direction: asc (default) or desc.
@@ -528,6 +646,19 @@ pub struct ListIssuesQuery {
     /// Who `assignee=me` means. Internal: set by the transport.
     #[serde(skip)]
     pub caller_user_id: Option<i64>,
+    /// LIF-525: who `workable=true` is asked for. An issue someone else
+    /// holds a live claim on is not workable for them; `None` treats every
+    /// live claim as someone else's. Internal: set by the transport.
+    #[serde(skip)]
+    pub claimant: Option<Claimant>,
+    /// LIF-525: last activity (the later of `updated_at` and the last claim
+    /// or re-claim, now for a live claim) strictly before this. The stale
+    /// checks use it. Internal: not a REST parameter.
+    #[serde(skip)]
+    pub idle_before: Option<String>,
+    /// LIF-525: last activity at or after this. Internal.
+    #[serde(skip)]
+    pub touched_since: Option<String>,
 }
 
 /// Per-status issue counts for a project (LIF-161). `total` is the sum of
@@ -683,6 +814,17 @@ pub struct Page {
     /// workspace-level pages — labels are project-scoped (LIF-105).
     #[serde(default)]
     pub labels: Vec<String>,
+    /// LIF-524: this is its project's conventions page.
+    #[serde(default)]
+    pub conventions: bool,
+    /// LIF-524: the conventions page's on/off toggle. Off keeps the text but
+    /// leaves it out of the briefing. Always true on other pages.
+    #[serde(default = "default_true")]
+    pub conventions_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -699,6 +841,10 @@ pub struct CreatePage {
     /// project_id), since labels are project-scoped (LIF-105).
     #[serde(default)]
     pub labels: Vec<String>,
+    /// LIF-524: make this the project's conventions page. Refused when the
+    /// project already has a live one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conventions: bool,
     /// LIF-409: see [`CreateIssue::attachments`].
     #[serde(skip)]
     pub attachments: AttachmentActor,
@@ -715,6 +861,7 @@ impl Default for CreatePage {
             content: String::new(),
             status: default_page_status(),
             labels: Vec::new(),
+            conventions: false,
             attachments: AttachmentActor::default(),
         }
     }
@@ -747,6 +894,9 @@ pub struct UpdatePage {
     /// no-ops for workspace pages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
+    /// LIF-524: turn the conventions page on or off. Refused on other pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conventions_enabled: Option<bool>,
     /// LIF-441: optimistic-concurrency precondition, exactly as on
     /// [`UpdateIssue`]. `None` keeps last-writer-wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1004,6 +1154,21 @@ pub struct Bot {
     pub connected: bool,
     #[serde(default)]
     pub tool_id: Option<String>,
+    /// When its newest live API key was issued, if it has one.
+    #[serde(default)]
+    pub key_created_at: Option<String>,
+    /// Whether a live OAuth token connects it (a client that signed in).
+    #[serde(default)]
+    pub oauth: bool,
+    /// Its most recent write or MCP read, `YYYY-MM-DD HH:MM:SS` UTC.
+    #[serde(default)]
+    pub last_active: Option<String>,
+    /// Writes it has made, from the audit log.
+    #[serde(default)]
+    pub changes: i64,
+    /// Comments it wrote. Deleting the account deletes these.
+    #[serde(default)]
+    pub comments: i64,
 }
 
 // ── API Key (user-facing) ────────────────────────────────────
@@ -1031,6 +1196,11 @@ pub struct Comment {
     pub author: String,
     /// Author display name (joined from users table on read)
     pub author_display_name: String,
+    /// GitHub #122: when the author is an agent, its owner's username, so
+    /// identical agent names can be told apart. Display only; `None` for
+    /// people, ownerless agents and imported comments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_owner_username: Option<String>,
     pub content: String,
     pub created_at: String,
     pub updated_at: String,
@@ -1038,20 +1208,24 @@ pub struct Comment {
     /// pages. See [`Issue::seq`].
     #[serde(default)]
     pub seq: i64,
-    /// LIF-486: `verification` for evidence recorded by closing an issue.
+    /// Ordinary discussion, a decision, or evidence recorded by closing an issue.
     #[serde(default)]
     pub kind: CommentKind,
 }
 
 /// What a comment is (migration 056). The string forms match the column's
 /// CHECK constraint exactly.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "lowercase")]
 pub enum CommentKind {
     #[default]
     Comment,
     /// Completion evidence written by `update_issue` alongside a close.
     Verification,
+    Decision,
 }
 
 impl CommentKind {
@@ -1059,6 +1233,7 @@ impl CommentKind {
         match self {
             CommentKind::Comment => "comment",
             CommentKind::Verification => "verification",
+            CommentKind::Decision => "decision",
         }
     }
 }
@@ -1068,6 +1243,7 @@ impl rusqlite::types::FromSql for CommentKind {
         match value.as_str()? {
             "comment" => Ok(CommentKind::Comment),
             "verification" => Ok(CommentKind::Verification),
+            "decision" => Ok(CommentKind::Decision),
             _ => Err(rusqlite::types::FromSqlError::InvalidType),
         }
     }
@@ -1082,6 +1258,29 @@ impl rusqlite::types::ToSql for CommentKind {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateComment {
     pub content: String,
+    #[serde(default)]
+    pub kind: CommentWriteKind,
+}
+
+/// Kinds callers can write directly. Verification is reserved for closing issues.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, rmcp::schemars::JsonSchema, clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+#[schemars(crate = "rmcp::schemars")]
+pub enum CommentWriteKind {
+    #[default]
+    Comment,
+    Decision,
+}
+
+impl From<CommentWriteKind> for CommentKind {
+    fn from(kind: CommentWriteKind) -> Self {
+        match kind {
+            CommentWriteKind::Comment => Self::Comment,
+            CommentWriteKind::Decision => Self::Decision,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1091,9 +1290,8 @@ pub struct UpdateComment {
 
 /// LIF-263: a user who can be `@`-mentioned in a comment. Powers
 /// `GET /api/projects/{id}/mention-candidates` — the autocomplete list the
-/// composer fuzzy-filters client-side. Scoped to project members when
-/// `authz_enforced` is on, all users otherwise (see
-/// `db::queries::comments::mention_candidates`).
+/// composer fuzzy-filters client-side. Scoped to the project's members and
+/// the instance admins (see `db::queries::comments::mention_candidates`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MentionCandidate {
     pub user_id: i64,
@@ -1149,6 +1347,10 @@ pub struct Activity {
     pub actor_username: Option<String>,
     pub actor_display_name: Option<String>,
     pub actor_is_bot: bool,
+    /// GitHub #122: when the actor is an agent, its owner's username. Display
+    /// only; `None` for people, ownerless agents and imported rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_owner_username: Option<String>,
     /// web | mcp | api | cli | system
     pub transport: String,
     pub entity_type: String,
@@ -1180,6 +1382,9 @@ pub struct ActorStat {
     pub username: Option<String>,
     pub display_name: Option<String>,
     pub is_bot: bool,
+    /// GitHub #122: an agent's owner's username, for display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_username: Option<String>,
     /// Total audit entries by this actor in the project.
     pub actions: i64,
     /// Timestamp of their most recent action.
@@ -1334,6 +1539,10 @@ pub struct PageChange {
     /// Label names (LIF-105, project-scoped), resolved in one grouped query
     /// per response page.
     pub labels: Vec<String>,
+    /// LIF-524: see [`Page::conventions`].
+    pub conventions: bool,
+    /// LIF-524: see [`Page::conventions_enabled`].
+    pub conventions_enabled: bool,
 }
 
 /// A live comment in the sync stream. The body is omitted on purpose:
@@ -1403,9 +1612,12 @@ impl Change {
 /// `GET /api/projects/{id}/changes` response.
 #[derive(Debug, Serialize)]
 pub struct ChangesPage {
+    pub database_id: String,
+    /// Discard the replica and fetch /index when the cursor is ahead of this database.
+    pub reset: bool,
     pub changes: Vec<Change>,
-    /// The highest seq in `changes`, or the `since` the caller supplied when
-    /// the page is empty — a cursor never moves backwards.
+    /// The highest seq in `changes`, or `since` on an empty page. A reset uses
+    /// zero and requires replacing the replica rather than advancing it.
     pub cursor: i64,
     pub has_more: bool,
 }
@@ -1413,6 +1625,7 @@ pub struct ChangesPage {
 /// `GET /api/projects/{id}/index` response: the cold-start snapshot.
 #[derive(Debug, Serialize)]
 pub struct IndexSnapshot {
+    pub database_id: String,
     /// Resume `/changes` from here. Read *before* the lists below, so a write
     /// racing the bootstrap is re-delivered rather than skipped — see
     /// `db::queries::changes::get_index`.
@@ -1485,7 +1698,7 @@ pub struct PlanStepNode {
 /// Create a plan, optionally anchored to an issue, with a full nested step
 /// tree authored in one call. Issue references are pre-resolved to ids by the
 /// MCP/REST layer.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CreatePlan {
     pub project_id: i64,
     pub title: String,
@@ -1495,7 +1708,7 @@ pub struct CreatePlan {
 }
 
 /// A step in a create_plan tree. Recursive via `steps`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CreatePlanStep {
     pub title: String,
     #[serde(default)]

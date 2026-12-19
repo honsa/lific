@@ -67,14 +67,13 @@ async function waitForServer(url: string, timeoutMs: number): Promise<void> {
   throw new Error(`server did not answer at ${url} within ${timeoutMs}ms`);
 }
 
-/** Calls the REST API from inside the page with the session's token. */
+/** Calls the REST API from inside the page on the session cookie. */
 async function api(page: Page, method: string, path: string, body?: unknown): Promise<any> {
   return page.evaluate(
     async ([method, path, body]) => {
       const res = await fetch(`/api${path}`, {
         method,
         headers: {
-          Authorization: `Bearer ${localStorage.getItem("lific_token")}`,
           "Content-Type": "application/json",
         },
         body: body === undefined ? undefined : JSON.stringify(body),
@@ -92,10 +91,8 @@ async function signIn(context: BrowserContext, base: string, identity: string, p
   await page.fill("#login-identity", identity);
   await page.fill("#login-password", password);
   await page.click("button[type=submit]");
+  // The app leaves the login route once the session cookie is set.
   await page.waitForURL((url) => !url.href.includes("login"), { timeout: 15_000 });
-  // The route changes before the session token is stored; navigating away
-  // in that gap loads the next page signed out.
-  await page.waitForFunction(() => localStorage.getItem("lific_token"), null, { timeout: 15_000 });
   return page;
 }
 
@@ -176,8 +173,9 @@ async function setFilter(page: Page, value: string) {
   await page.getByRole("button", { name: /^Filter/ }).first().click();
   const section = page.getByTestId("filter-assignee");
   await section.waitFor({ state: "visible" });
-  if (value === "") await section.getByRole("button", { name: /^Any No assignee filter/ }).click();
-  else await section.locator(`[data-assignee-filter="${value}"]`).click();
+  // Filters are multi-select, so clear the section before choosing one.
+  await section.getByRole("button", { name: /^Any No assignee filter/ }).click();
+  if (value !== "") await section.locator(`[data-assignee-filter="${value}"]`).click();
   await page.getByRole("button", { name: "Close filters" }).click();
   await section.waitFor({ state: "detached" });
 }
@@ -286,6 +284,11 @@ async function main(): Promise<number> {
     await expectRows(page, [lead.identifier], [bulkA.identifier], "Needs a person filter");
     await setFilter(page, "none");
     await expectRows(page, [bulkA.identifier, bulkB.identifier], [lead.identifier], "Any agent filter");
+    await setFilter(page, "me");
+    await page.getByRole("button", { name: /^Filter/ }).first().click();
+    await page.getByTestId("filter-assignee").locator('[data-assignee-filter="none"]').click();
+    await page.getByRole("button", { name: "Close filters" }).click();
+    await expectRows(page, [lead.identifier, bulkA.identifier, bulkB.identifier], [], "Me or Any agent filter");
     await setFilter(page, "");
     await expectRows(page, [lead.identifier, bulkA.identifier], [], "no assignee filter");
     console.log("ok   list filters by Me, Needs a person and Any agent");

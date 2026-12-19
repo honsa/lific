@@ -25,6 +25,7 @@
    * docked sidebar too — that compromise only existed because the accordion
    * had nowhere to put a second level.
    */
+  import GitHubLink from "./GitHubLink.svelte";
   import ProjectIcon from "./ProjectIcon.svelte";
   import { onMount, tick, untrack } from "svelte";
   import { mobileNavState } from "./mobileNavState.svelte";
@@ -46,17 +47,24 @@
     LayoutGrid,
     Layers,
     FileText,
+    ScrollText,
     ListChecks,
     History,
     TrendingUp,
     Waypoints,
     Paperclip,
     Ellipsis,
-    ArrowUp,
-    ArrowDown,
+    Folder,
+    FolderOpen,
+    Inbox,
+    UserCheck,
+    Bot,
+    LogIn,
   } from "lucide-svelte";
+  import { signInRoute } from "./signedOut";
   import type { AuthUser, Project, ProjectGroup } from "./api";
   import { NEW_GROUP } from "./projectGroups";
+  import { keyOf, newFolderSlot, type FolderNode, type TreeNode } from "./sidebarTree";
   import type { ThemePreference } from "./theme";
 
   let {
@@ -64,10 +72,10 @@
     route,
     navigate,
     user,
+    signedOut = false,
     projects,
-    groups,
-    projectsIn,
-    ungrouped,
+    tree,
+    newFolderParent = null,
     collapsedGroups,
     onToggleGroup,
     onOpenPalette,
@@ -80,20 +88,23 @@
     onCancelGroupEdit,
     groupEditError = "",
     orderError = "",
-    onMoveProject,
-    onMoveGroup,
     themePref,
     themeResolved,
     onCycleTheme,
+    inboxCount = null,
+    assignedCount = null,
   }: {
     open?: boolean;
     route: string;
     navigate: (path: string) => void;
-    user: AuthUser;
+    user: AuthUser | null;
+    /** LIF-583: no account features, a Sign in row in the footer. */
+    signedOut?: boolean;
     projects: Project[];
-    groups: ProjectGroup[];
-    projectsIn: (group: ProjectGroup) => Project[];
-    ungrouped: Project[];
+    /** The sidebar tree, shared with the docked sidebar. */
+    tree: TreeNode[];
+    /** Where a folder being created will appear; null is the top level. */
+    newFolderParent?: number | null;
     collapsedGroups: Set<number>;
     onToggleGroup: (id: number) => void;
     onOpenPalette: () => void;
@@ -106,11 +117,11 @@
     onCancelGroupEdit: () => void;
     groupEditError?: string;
     orderError?: string;
-    onMoveProject?: (project: Project, direction: "up" | "down") => void | Promise<void>;
-    onMoveGroup?: (group: ProjectGroup, direction: "up" | "down") => void | Promise<void>;
     themePref: ThemePreference;
     themeResolved: "light" | "dark";
     onCycleTheme: (event: MouseEvent) => void;
+    inboxCount?: number | null;
+    assignedCount?: number | null;
   } = $props();
 
   // ── Mount / visibility ──────────────────────────────────────
@@ -162,9 +173,12 @@
     };
   });
 
+  /** Focus the pane's first control, skipping links that leave the menu, and
+   *  without scrolling: the pane is still sliding in, and a focus scroll would
+   *  jump it into place. */
   function focusPane() {
     const pane = level === 1 ? projectEl : rootEl;
-    pane?.querySelector<HTMLElement>("button, a[href]")?.focus();
+    pane?.querySelector<HTMLElement>("button, a[href]:not([data-mobile-brand], [target='_blank'])")?.focus({ preventScroll: true });
   }
 
   function present(entry: MobileNavEntry | null) {
@@ -180,10 +194,12 @@
         ? active : document.querySelector<HTMLElement>('button[aria-label="Open navigation"]');
       paneSnap = true;
     }
-    if (entry?.project) {
-      viewIdentifier = entry.project;
+    settling = false;
+    // Closing keeps the level, so the panel slides out with the pane it shows.
+    if (entry) {
+      if (entry.project) viewIdentifier = entry.project;
+      level = entry.depth === 2 ? 1 : 0;
     }
-    level = entry?.depth === 2 ? 1 : 0;
     historyOpen = !!entry;
     open = !!entry;
     mobileNavState.open = open;
@@ -310,6 +326,8 @@
   // scrolls (the panes are `touch-action: pan-y`, so the browser keeps
   // vertical panning and only hands us the horizontal component).
   let dragging = $state(false);
+  // After a committed swipe back, show the root until the history step lands.
+  let settling = $state(false);
   let dragProgress = $state(0); // level position while dragging, 0..1
   let dragShift = $state(0); // px the whole panel is pulled left by
   let pending = false;
@@ -324,6 +342,7 @@
 
   function onPointerDown(e: PointerEvent) {
     if (e.pointerType === "mouse" || !open) return;
+    settling = false;
     pending = true;
     activePointer = e.pointerId;
     startX = e.clientX;
@@ -383,8 +402,10 @@
     dragProgress = 0;
     dragShift = 0;
     if (!commit) return;
-    if (level === 1) pop();
-    else close();
+    if (level === 1) {
+      settling = true;
+      pop();
+    } else close();
   }
 
   function onPointerCancel(e: PointerEvent) {
@@ -397,7 +418,7 @@
   }
 
   // ── Derived presentation ────────────────────────────────────
-  let progress = $derived(dragging ? dragProgress : level);
+  let progress = $derived(dragging || settling ? dragProgress : level);
   // The root pane drifts a quarter-width left and dims as the project pane
   // covers it; that depth cue is what reads as "pushed" rather than "swapped".
   let rootStyle = $derived(
@@ -489,17 +510,17 @@
   }
   async function saveEdit() {
     if (editBusy) return;
-    if (!draftGroupName?.trim()) { editError = "Enter a group name."; editInput?.focus(); return; }
+    if (!draftGroupName?.trim()) { editError = "Enter a folder name."; editInput?.focus(); return; }
     editBusy = true;
     editError = "";
     try {
       const result = await onCommitGroupName();
       if (result === false || editingGroupId != null) {
-        editError = groupEditError || "Couldn't save the group. Try again.";
+        editError = groupEditError || "Couldn't save the folder. Try again.";
         void tick().then(() => editInput?.focus());
       } else restoreEditFocus();
     } catch (error) {
-      editError = error instanceof Error ? error.message : "Couldn't save the group. Try again.";
+      editError = error instanceof Error ? error.message : "Couldn't save the folder. Try again.";
       void tick().then(() => editInput?.focus());
     } finally { editBusy = false; }
   }
@@ -510,14 +531,6 @@
     editReturnGroup = null;
     onProjectMenu(e, project);
     anchorMenu(e);
-    if (onMoveProject) {
-      const group = groups.find((g) => g.project_ids.includes(project.id));
-      const ordered = group ? projectsIn(group) : ungrouped;
-      contextMenuState.items = [...contextMenuState.items.filter((item) => item.label !== "Move up" && item.label !== "Move down"),
-        { label: "Move up", icon: ArrowUp, disabled: ordered[0]?.id === project.id, action: () => void onMoveProject?.(project, "up") },
-        { label: "Move down", icon: ArrowDown, disabled: ordered.at(-1)?.id === project.id, action: () => void onMoveProject?.(project, "down") },
-      ];
-    }
   }
   function groupMenu(e: MouseEvent, group: ProjectGroup) {
     editReturn = e.currentTarget as HTMLElement;
@@ -525,12 +538,6 @@
     editReturnGroup = group.id;
     onGroupMenu(e, group);
     anchorMenu(e);
-    if (onMoveGroup) {
-      contextMenuState.items = [...contextMenuState.items.filter((item) => item.label !== "Move up" && item.label !== "Move down"),
-        { label: "Move up", icon: ArrowUp, disabled: groups[0]?.id === group.id, action: () => void onMoveGroup?.(group, "up") },
-        { label: "Move down", icon: ArrowDown, disabled: groups.at(-1)?.id === group.id, action: () => void onMoveGroup?.(group, "down") },
-      ];
-    }
   }
 
   function anchorMenu(e: MouseEvent) {
@@ -564,6 +571,7 @@
     { slug: "graph", label: "Graph", icon: Waypoints },
     { slug: "modules", label: "Modules", icon: Layers },
     { slug: "pages", label: "Pages", icon: FileText },
+    { slug: "conventions", label: "Conventions", icon: ScrollText },
     { slug: "files", label: "Files", icon: Paperclip },
     { slug: "plans", label: "Plans", icon: ListChecks },
     { slug: "activity", label: "Activity", icon: History },
@@ -579,7 +587,7 @@
     bind:this={panelEl}
     bind:clientWidth={panelWidth}
     data-mobile-nav
-    class="sidebar-theme mobile-sidebar md:hidden fixed inset-0 z-[60] flex flex-col overflow-hidden bg-[var(--chrome)]
+    class="sidebar-theme mobile-sidebar md:hidden fixed inset-0 z-[60] flex flex-col overflow-clip bg-[var(--chrome)]
            ease-[var(--ease-out-expo)] focus:outline-none
            {dragging ? 'transition-none' : 'transition-transform duration-300'}
            {open ? '' : 'pointer-events-none'}"
@@ -610,10 +618,19 @@
       <div
         class="shrink-0 flex items-center gap-2 px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2"
       >
-        <img src="/logo.webp" alt="" width="28" height="28" class="rounded-md shrink-0" />
-        <span class="font-display text-heading tracking-tight text-[var(--text)] leading-none flex-1">
-          Lific
-        </span>
+        <a
+          data-mobile-brand
+          class="flex flex-1 min-w-0 items-center gap-2 rounded-lg"
+          href="#/"
+          aria-label="Lific home"
+          onclick={(e) => go(e, "/")}
+        >
+          <img src="/logo.webp" alt="" width="28" height="28" class="rounded-md shrink-0" />
+          <span class="font-display text-heading tracking-tight text-[var(--text)] leading-none">
+            Lific
+          </span>
+        </a>
+        <GitHubLink size={18} class="size-11 min-w-[44px] -mr-2 rounded-lg active:bg-[var(--bg-subtle)]" />
         <span
           class="text-micro text-[var(--text-faint)] shrink-0"
         >
@@ -629,6 +646,7 @@
         </button>
       </div>
 
+      {#if !signedOut}
       <div class="shrink-0 px-3 pb-3">
         <button
           class="sidebar-launcher w-full h-11 flex items-center gap-2.5 px-3 rounded-lg transition-colors"
@@ -640,8 +658,10 @@
           <span class="flex-1 text-left text-body-lg">Search issues, pages, projects…</span>
         </button>
       </div>
+      {/if}
 
       <nav class="flex-1 min-h-0 overflow-y-auto overscroll-contain px-2 pb-3">
+        {#if !signedOut}
         <a
           class="sidebar-destination mobile-main-row w-full min-h-12 flex items-center gap-3 px-3 rounded-lg text-left text-body-lg transition-colors"
           href="#/"
@@ -651,19 +671,39 @@
           <Home size={18} class="shrink-0" />
           Home
         </a>
+        {#snippet workspaceRow(href: string, label: string, Icon: typeof Home, count: number | null, tone: "accent" | "plain")}
+          <a
+            class="sidebar-destination mobile-main-row w-full min-h-12 flex items-center gap-3 px-3 rounded-lg text-left text-body-lg transition-colors"
+            href={`#${href}`}
+            aria-current={route === href ? "page" : undefined}
+            onclick={(e) => go(e, href)}
+          >
+            <Icon size={18} class="shrink-0" />
+            <span class="flex-1 min-w-0 truncate">{label}</span>
+            {#if count}
+              <span class="sidebar-count" data-tone={tone}>{count >= 50 ? "50+" : count}</span>
+            {/if}
+          </a>
+        {/snippet}
+        {@render workspaceRow("/inbox", "Inbox", Inbox, inboxCount, "accent")}
+        {@render workspaceRow("/assigned", "Assigned to me", UserCheck, assignedCount, "plain")}
+        {@render workspaceRow("/agents", "Agent activity", Bot, null, "plain")}
+        {/if}
 
         <div class="flex items-center justify-between pl-3 pr-1 pt-2 pb-1">
           <span class="sidebar-section-label text-micro font-semibold uppercase text-[var(--text-faint)]">
             Projects
           </span>
+          {#if !signedOut}
           <button
             class="size-11 -mr-1 grid place-items-center rounded-lg
                    text-[var(--text-faint)] active:bg-[var(--bg-subtle)] transition-colors"
-            aria-label="New project or group"
+            aria-label="New project or folder"
             onclick={createMenu}
           >
             <Plus size={18} />
           </button>
+          {/if}
         </div>
 
         {#if orderError}
@@ -681,7 +721,7 @@
             onclick={() => push(project)}
             data-mobile-project-trigger={project.identifier}
             aria-label="Open {project.name} navigation"
-            oncontextmenu={(e) => projectMenu(e, project)}
+            oncontextmenu={signedOut ? undefined : (e) => projectMenu(e, project)}
           >
             {#if project.emoji}
               <span class="mobile-project-icon grid place-items-center shrink-0">
@@ -703,7 +743,9 @@
             </span>
             <ChevronRight size={17} class="mobile-project-chevron shrink-0 text-[var(--text-faint)]" />
           </button>
+          {#if !signedOut}
           <button class="size-11 shrink-0 grid place-items-center rounded-lg text-[var(--text-muted)] active:bg-[var(--bg-subtle)]" aria-label="Actions for {project.name}" aria-haspopup="menu" onclick={(e) => projectMenu(e, project)}><Ellipsis size={18} /></button>
+          {/if}
           </div>
         {/snippet}
 
@@ -714,8 +756,9 @@
             bind:this={editInput}
             class="w-full h-11 px-3 my-1 rounded-lg text-[16px] bg-[var(--bg)]
                    border border-[var(--border)] text-[var(--text)]"
-            placeholder="Group name"
-            aria-label="Group name"
+            placeholder="Folder name"
+            aria-label="Folder name"
+            maxlength="80"
             aria-invalid={!!(editError || groupEditError)}
             aria-describedby={editError || groupEditError ? "mobile-group-error" : undefined}
             disabled={editBusy}
@@ -735,11 +778,8 @@
           </div>
         {/snippet}
 
-        {#if editingGroupId === NEW_GROUP}
-          {@render groupNameInput()}
-        {/if}
-
-        {#each groups as group (group.id)}
+        {#snippet folderRow(node: FolderNode)}
+          {@const group = node.folder}
           {@const collapsed = collapsedGroups.has(group.id)}
           {#if editingGroupId === group.id}
             {@render groupNameInput()}
@@ -751,34 +791,48 @@
                      text-[var(--text-muted)] active:bg-[var(--bg-subtle)] transition-colors"
               aria-expanded={!collapsed}
               onclick={() => onToggleGroup(group.id)}
-              oncontextmenu={(e) => groupMenu(e, group)}
+              oncontextmenu={signedOut ? undefined : (e) => groupMenu(e, group)}
             >
               <ChevronRight
                 size={15}
                 class="shrink-0 transition-transform text-[var(--text-faint)]
                        {collapsed ? '' : 'rotate-90'}"
               />
+              {#if collapsed}<Folder size={15} class="shrink-0" />{:else}<FolderOpen size={15} class="shrink-0" />{/if}
               <span class="truncate flex-1">{group.name}</span>
+              <span class="shrink-0 text-micro tabular-nums text-[var(--text-faint)]" aria-hidden="true">{node.projectCount}</span>
             </button>
-            <button data-mobile-group-actions={group.id} class="size-11 shrink-0 grid place-items-center rounded-lg text-[var(--text-muted)] active:bg-[var(--bg-subtle)]" aria-label="Actions for {group.name}" aria-haspopup="menu" onclick={(e) => groupMenu(e, group)}><Ellipsis size={18} /></button>
+            <button data-mobile-group-actions={group.id} class="size-11 shrink-0 grid place-items-center rounded-lg text-[var(--text-muted)] active:bg-[var(--bg-subtle)]" aria-label="Actions for folder {group.name}" aria-haspopup="menu" onclick={(e) => groupMenu(e, group)}><Ellipsis size={18} /></button>
             </div>
           {/if}
           {#if !collapsed}
             <div class="mobile-group-projects">
-              {#each projectsIn(group) as project (project.id)}
-                {@render projectRow(project)}
-              {/each}
+              {@render treeNodes(node.children, group.id)}
+              {#if node.children.length === 0 && !(editingGroupId === NEW_GROUP && newFolderParent === group.id)}
+                <p class="px-3 py-2 text-body-sm text-[var(--text-faint)]">Empty</p>
+              {/if}
             </div>
           {/if}
-        {/each}
+        {/snippet}
 
-        <div class:mobile-ungrouped={groups.length > 0}>
-          {#each ungrouped as project (project.id)}
-            {@render projectRow(project)}
+        {#snippet treeNodes(nodes: TreeNode[], parent: number | null)}
+          {@const slot = editingGroupId === NEW_GROUP && newFolderParent === parent ? newFolderSlot(nodes) : -1}
+          {#each nodes as node, i (keyOf(node))}
+            {#if i === slot}{@render groupNameInput()}{/if}
+            {#if node.kind === "folder"}
+              {@render folderRow(node)}
+            {:else}
+              {@render projectRow(node.project)}
+            {/if}
           {/each}
-        </div>
+          {#if slot === nodes.length}{@render groupNameInput()}{/if}
+        {/snippet}
 
-        {#if projects.length === 0 && groups.length === 0 && editingGroupId !== NEW_GROUP}
+        {@render treeNodes(tree, null)}
+
+        {#if signedOut && projects.length === 0}
+          <p class="px-3 py-8 text-body text-[var(--text-faint)]">No published projects.</p>
+        {:else if tree.length === 0 && editingGroupId !== NEW_GROUP}
           <div class="px-3 py-8">
             <p class="text-body text-[var(--text-faint)] mb-3">No projects yet.</p>
             <a
@@ -795,6 +849,19 @@
       <div
         class="sidebar-footer shrink-0 flex items-center gap-1 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]"
       >
+        {#if signedOut || !user}
+        <!-- LIF-583: the way in, where the account row would be. -->
+        <a
+          class="mobile-main-row flex-1 min-w-0 min-h-12 flex items-center justify-center gap-2 px-3 rounded-lg
+                 text-body-lg font-medium text-[var(--btn-success-text)] bg-[var(--btn-success)]"
+          href="#/login"
+          data-sign-in
+          onclick={(e) => go(e, signInRoute())}
+        >
+          <LogIn size={18} class="shrink-0" />
+          Sign in
+        </a>
+        {:else}
         <a
           class="sidebar-destination mobile-main-row flex-1 min-w-0 min-h-12 flex items-center gap-3 px-2 rounded-lg text-left transition-colors"
           href="#/settings"
@@ -817,6 +884,7 @@
             </div>
           </div>
         </a>
+        {/if}
         <button
           class="size-11 shrink-0 grid place-items-center rounded-lg
                  text-[var(--text-muted)] active:bg-[var(--bg-subtle)] transition-colors"

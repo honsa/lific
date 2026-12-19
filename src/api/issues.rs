@@ -8,24 +8,31 @@ use crate::db::{DbPool, models::*};
 use crate::error::LificError;
 use crate::realtime::{RealtimeEvent, RealtimeHub};
 
+use super::idempotency;
 use super::{filter_visible, retain_visible_relations, with_read, with_write};
+use crate::db::queries::op_keys::Written;
 
 pub(super) async fn list_issues(
     State(db): State<DbPool>,
     Extension(identity): Extension<Option<crate::resolve_caller::ResolvedIdentity>>,
+    headers: axum::http::HeaderMap,
     Query(mut q): Query<ListIssuesQuery>,
 ) -> Result<Json<Vec<Issue>>, LificError> {
     if q.assignee.is_some() {
         q.caller_user_id = caller_id(&db, &identity)?;
     }
+    // LIF-525: workable leaves out what another worker holds.
+    if q.workable == Some(true) && identity.is_some() {
+        q.claimant = Some(rest_claimant(&identity, &headers)?);
+    }
     if let Some(pid) = q.project_id {
-        authz::require_role(&db, &identity, pid, Role::Viewer)?;
+        authz::require_read(&db, &identity, pid)?;
         let mut issues = with_read(&db, |conn| crate::db::queries::list_issues(conn, &q))?;
         retain_visible_relations(&db, &identity, &mut issues)?;
         return Ok(Json(issues));
     }
     // Cross-project list: filter instead of denying (LIF-197 scope item 2).
-    let visible = authz::visible_project_ids(&db, &identity)?;
+    let visible = authz::readable_project_ids(&db, &identity)?;
     let mut issues = with_read(&db, |conn| {
         let mut issues = crate::db::queries::list_issues(conn, &q)?;
         crate::db::queries::retain_visible_relations(conn, &mut issues, visible.as_ref());
@@ -91,7 +98,7 @@ pub(super) async fn get_issue(
     Path(id): Path<i64>,
 ) -> Result<Json<Issue>, LificError> {
     let mut issue = with_read(&db, |conn| crate::db::queries::get_issue(conn, id))?;
-    authz::require_role(&db, &identity, issue.project_id, Role::Viewer)?;
+    authz::require_read(&db, &identity, issue.project_id)?;
     retain_visible_relations(&db, &identity, std::slice::from_mut(&mut issue))?;
     Ok(Json(issue))
 }
@@ -105,7 +112,7 @@ pub(super) async fn resolve_issue(
         let id = crate::db::queries::resolve_identifier(conn, &identifier)?;
         crate::db::queries::get_issue(conn, id)
     })?;
-    authz::require_role(&db, &identity, issue.project_id, Role::Viewer)?;
+    authz::require_read(&db, &identity, issue.project_id)?;
     let mut issue = issue;
     retain_visible_relations(&db, &identity, std::slice::from_mut(&mut issue))?;
     Ok(Json(issue))
@@ -115,22 +122,32 @@ pub(super) async fn create_issue(
     State(db): State<DbPool>,
     Extension(realtime): Extension<RealtimeHub>,
     Extension(identity): Extension<Option<crate::resolve_caller::ResolvedIdentity>>,
+    headers: axum::http::HeaderMap,
     Json(mut input): Json<CreateIssue>,
-) -> Result<Json<Issue>, LificError> {
+) -> Result<Written<Issue>, LificError> {
     authz::require_role(&db, &identity, input.project_id, Role::Maintainer)?;
     let user = super::require_user(&identity)?;
+    let op_key = idempotency::key(&identity, &headers, "rest.create_issue", &input)?;
     // LIF-262/LIF-409: the description's attachment references are linked by
     // `create_issue` itself, inside its savepoint, with the caller's reach.
     input.attachments = AttachmentActor::Authenticated(CommentActor::from(&user));
-    let issue = db.transaction(|conn| {
+    let written = db.transaction(|conn| {
         // The gate above ran on a read connection before this write began.
         // Re-run it here so the role that decides which attachment references
         // may be linked is read on the connection that writes those links,
         // inside one immediate transaction: no revocation can slip between.
         authz::require_role_conn(conn, &identity, input.project_id, Role::Maintainer)?;
+        if let Some(stored) = idempotency::replay(conn, op_key.as_ref())? {
+            return Ok(Written::Replayed(stored));
+        }
         resolve_me(conn, &identity, input.assignees.as_mut())?;
-        crate::db::queries::create_issue(conn, &input)
+        let issue = crate::db::queries::create_issue(conn, &input)?;
+        idempotency::record(conn, op_key.as_ref(), &issue)?;
+        Ok(Written::Fresh(issue))
     })?;
+    let Written::Fresh(issue) = written else {
+        return Ok(written);
+    };
     realtime.send_with_seq(
         RealtimeEvent::IssueCreated {
             project_id: issue.project_id,
@@ -138,7 +155,7 @@ pub(super) async fn create_issue(
         },
         issue.seq,
     );
-    Ok(Json(issue))
+    Ok(Written::Fresh(issue))
 }
 
 pub(super) async fn update_issue(
@@ -187,6 +204,209 @@ pub(super) fn commit_issue_update(
         issue.seq,
     );
     Ok(issue)
+}
+
+/// Optional body of `POST /api/issues/{id}/claim` and `/release` (LIF-525).
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClaimRequest {
+    /// Claim length, 1 to 1440 minutes (default 15). Claim only.
+    pub minutes: Option<i64>,
+}
+
+impl ClaimRequest {
+    /// An empty body is the defaults.
+    fn parse(body: &[u8]) -> Result<Self, LificError> {
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self::default());
+        }
+        serde_json::from_slice(body)
+            .map_err(|error| LificError::BadRequest(format!("invalid claim body: {error}")))
+    }
+}
+
+/// LIF-525: who a REST call claims as: the authenticated account, and the
+/// worker its `X-Lific-Worker` or `Mcp-Session-Id` header names. The header
+/// is the only source, so the list's `workable` filter, which reads the same
+/// header, always agrees with the claim. Neither header means a claim tied
+/// to the account alone.
+fn rest_claimant(
+    identity: &Option<crate::resolve_caller::ResolvedIdentity>,
+    headers: &axum::http::HeaderMap,
+) -> Result<Claimant, LificError> {
+    let user = super::require_user(identity)?;
+    Ok(Claimant {
+        user_id: user.id,
+        worker: crate::mcp::worker_from_headers(headers),
+    })
+}
+
+/// LIF-525: `POST /api/issues/{id}/claim`. Hold the issue for the caller,
+/// or extend the claim they hold; a todo or backlog issue becomes active. A
+/// live claim held by someone else is refused with 409, naming the holder.
+pub(super) async fn claim_issue(
+    State(db): State<DbPool>,
+    Extension(realtime): Extension<RealtimeHub>,
+    Extension(identity): Extension<Option<crate::resolve_caller::ResolvedIdentity>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Result<Json<Issue>, LificError> {
+    let request = ClaimRequest::parse(&body)?;
+    let minutes = crate::db::queries::claims::minutes(request.minutes)?;
+    let claimant = rest_claimant(&identity, &headers)?;
+    let project_id = with_read(&db, |conn| crate::db::queries::get_issue(conn, id))?.project_id;
+    authz::require_role(&db, &identity, project_id, Role::Maintainer)?;
+    let (issue, moved) = db.transaction(|conn| {
+        let current = crate::db::queries::get_issue(conn, id)?;
+        authz::require_role_conn(conn, &identity, current.project_id, Role::Maintainer)?;
+        if matches!(current.status, Status::Done | Status::Cancelled) {
+            return Err(LificError::BadRequest(format!(
+                "{} is {}; only open issues can be claimed",
+                current.identifier, current.status
+            )));
+        }
+        crate::db::queries::claims::claim(conn, id, &current.identifier, &claimant, minutes)?;
+        match crate::db::queries::claims::status_on_claim(current.status) {
+            Some(status) => {
+                let issue = crate::db::queries::update_issue(
+                    conn,
+                    id,
+                    &UpdateIssue {
+                        status: Some(status),
+                        ..Default::default()
+                    },
+                )?;
+                Ok((issue, true))
+            }
+            None => Ok((crate::db::queries::get_issue(conn, id)?, false)),
+        }
+    })?;
+    publish_claim_change(&realtime, &issue, moved);
+    let mut issue = issue;
+    retain_visible_relations(&db, &identity, std::slice::from_mut(&mut issue))?;
+    Ok(Json(issue))
+}
+
+/// LIF-525: `POST /api/issues/{id}/release`. End the caller's claim.
+/// Releasing when nothing is held succeeds; a live claim held by someone
+/// else is refused with 409.
+pub(super) async fn release_issue(
+    State(db): State<DbPool>,
+    Extension(realtime): Extension<RealtimeHub>,
+    Extension(identity): Extension<Option<crate::resolve_caller::ResolvedIdentity>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<i64>,
+    body: axum::body::Bytes,
+) -> Result<Json<Issue>, LificError> {
+    let request = ClaimRequest::parse(&body)?;
+    if request.minutes.is_some() {
+        return Err(LificError::BadRequest(
+            "minutes applies to claim only".into(),
+        ));
+    }
+    let claimant = rest_claimant(&identity, &headers)?;
+    let project_id = with_read(&db, |conn| crate::db::queries::get_issue(conn, id))?.project_id;
+    authz::require_role(&db, &identity, project_id, Role::Maintainer)?;
+    let issue = db.transaction(|conn| {
+        let current = crate::db::queries::get_issue(conn, id)?;
+        authz::require_role_conn(conn, &identity, current.project_id, Role::Maintainer)?;
+        crate::db::queries::claims::release(conn, id, &current.identifier, &claimant)?;
+        crate::db::queries::get_issue(conn, id)
+    })?;
+    publish_claim_change(&realtime, &issue, false);
+    let mut issue = issue;
+    retain_visible_relations(&db, &identity, std::slice::from_mut(&mut issue))?;
+    Ok(Json(issue))
+}
+
+/// A claim alone writes no issue row, so its seq has not moved and a
+/// replaying client would drop a seq-stamped event as a duplicate: send it
+/// seq-less instead, as advice to refresh. A claim that also moved the
+/// status wrote the row and gets the ordinary replayable event.
+fn publish_claim_change(realtime: &RealtimeHub, issue: &Issue, wrote_row: bool) {
+    let event = RealtimeEvent::IssueUpdated {
+        project_id: issue.project_id,
+        issue_id: issue.id,
+    };
+    if wrote_row {
+        realtime.send_with_seq(event, issue.seq);
+    } else {
+        realtime.send(event);
+    }
+}
+
+/// Body of `POST /api/issues/{id}/move` (LIF-487). The target is named by id
+/// or by identifier; `module_id` must belong to the target.
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct MoveIssueRequest {
+    pub project_id: Option<i64>,
+    pub project: Option<String>,
+    pub module_id: Option<i64>,
+}
+
+/// LIF-487: move an issue to another project. It takes a new identifier and
+/// the old one becomes an alias that keeps resolving. Writing to both projects
+/// needs Maintainer on each.
+pub(super) async fn move_issue_handler(
+    State(db): State<DbPool>,
+    Extension(realtime): Extension<RealtimeHub>,
+    Extension(identity): Extension<Option<crate::resolve_caller::ResolvedIdentity>>,
+    Path(id): Path<i64>,
+    Json(input): Json<MoveIssueRequest>,
+) -> Result<Json<crate::db::queries::issue_move::MovedIssue>, LificError> {
+    super::require_user(&identity)?;
+    let (source, target) = with_read(&db, |conn| {
+        let source = crate::db::queries::get_issue(conn, id)?.project_id;
+        let target = match (input.project_id, input.project.as_deref()) {
+            (Some(pid), _) => pid,
+            (None, Some(identifier)) => {
+                crate::db::queries::resolve_project_identifier(conn, identifier)?
+            }
+            (None, None) => {
+                return Err(LificError::BadRequest(
+                    "project_id or project is required".into(),
+                ));
+            }
+        };
+        Ok((source, target))
+    })?;
+    authz::require_role(&db, &identity, source, Role::Maintainer)?;
+    authz::require_role(&db, &identity, target, Role::Maintainer)?;
+    let moved = db.transaction(|conn| {
+        // Recheck both gates on the writing connection, against the issue's
+        // project as it stands inside this transaction.
+        let source = crate::db::queries::get_issue(conn, id)?.project_id;
+        authz::require_role_conn(conn, &identity, source, Role::Maintainer)?;
+        authz::require_role_conn(conn, &identity, target, Role::Maintainer)?;
+        crate::db::queries::issue_move::move_issue(
+            conn,
+            id,
+            target,
+            &crate::db::queries::issue_move::MoveIssue {
+                module_id: input.module_id,
+            },
+        )
+    })?;
+    // Subscribers of the old project see the issue leave; subscribers of the
+    // new one see it arrive.
+    realtime.send_with_seq(
+        RealtimeEvent::IssueDeleted {
+            project_id: moved.previous_project_id,
+            issue_id: moved.issue.id,
+        },
+        moved.issue.seq,
+    );
+    realtime.send_with_seq(
+        RealtimeEvent::IssueCreated {
+            project_id: moved.issue.project_id,
+            issue_id: moved.issue.id,
+        },
+        moved.issue.seq,
+    );
+    let mut moved = moved;
+    retain_visible_relations(&db, &identity, std::slice::from_mut(&mut moved.issue))?;
+    Ok(Json(moved))
 }
 
 pub(super) async fn delete_issue_handler(
@@ -252,7 +472,7 @@ pub(super) async fn project_relations(
     Extension(identity): Extension<Option<crate::resolve_caller::ResolvedIdentity>>,
     Path(id): Path<i64>,
 ) -> Result<Json<Vec<ProjectRelation>>, LificError> {
-    authz::require_role(&db, &identity, id, Role::Viewer)?;
+    authz::require_read(&db, &identity, id)?;
     with_read(&db, |conn| {
         crate::db::queries::list_project_relations(conn, id)
     })
@@ -459,6 +679,129 @@ mod tests {
         let deleted = next_event(&mut events).await;
         assert_eq!(deleted["type"], "issue.deleted");
         assert!(deleted["seq"].as_i64().unwrap() > updated["seq"].as_i64().unwrap());
+    }
+
+    // ── LIF-487: move to another project ────
+
+    #[tokio::test]
+    async fn moved_issue_resolves_by_its_old_identifier() {
+        let test = test_app_with_realtime();
+        let (source, _) = seed_project(&test.app).await;
+        let target = body_of(
+            json_post(
+                &test.app,
+                "/api/projects",
+                serde_json::json!({"name": "Other", "identifier": "OTH"}),
+            )
+            .await,
+        )
+        .await["id"]
+            .as_i64()
+            .unwrap();
+        let created = body_of(
+            json_post(
+                &test.app,
+                "/api/issues",
+                serde_json::json!({"project_id": source, "title": "Wandering"}),
+            )
+            .await,
+        )
+        .await;
+        let id = created["id"].as_i64().unwrap();
+        let mut events = test.realtime.subscribe();
+
+        let resp = json_post(
+            &test.app,
+            &format!("/api/issues/{id}/move"),
+            serde_json::json!({"project": "OTH"}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let moved = body_of(resp).await;
+        assert_eq!(moved["previous_identifier"], "TST-1");
+        assert_eq!(moved["issue"]["identifier"], "OTH-1");
+        assert_eq!(moved["issue"]["project_id"], target);
+
+        let left = next_event(&mut events).await;
+        assert_eq!(left["type"], "issue.deleted");
+        assert_eq!(left["project_id"], source);
+        let arrived = next_event(&mut events).await;
+        assert_eq!(arrived["type"], "issue.created");
+        assert_eq!(arrived["project_id"], target);
+
+        let resolved = json_get(&test.app, "/api/issues/resolve/TST-1").await;
+        assert_eq!(resolved.status(), StatusCode::OK);
+        let resolved = body_of(resolved).await;
+        assert_eq!(resolved["id"], id);
+        assert_eq!(resolved["identifier"], "OTH-1");
+    }
+
+    #[tokio::test]
+    async fn move_needs_a_target_and_a_different_project() {
+        let app = test_app();
+        let (project_id, _) = seed_project(&app).await;
+        let (id, _) = seed_issue_with_seq(&app, project_id, "Staying").await;
+
+        let resp = json_post(
+            &app,
+            &format!("/api/issues/{id}/move"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = json_post(
+            &app,
+            &format!("/api/issues/{id}/move"),
+            serde_json::json!({"project_id": project_id}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn move_needs_maintainer_on_both_projects() {
+        use crate::db::models::{CreateProject, Role};
+
+        let (db, _admin, _lead, maintainer, _viewer, _non_member, source) = setup_membership_test();
+        let target = {
+            let conn = db.write().unwrap();
+            let target = crate::db::queries::create_project(
+                &conn,
+                &CreateProject {
+                    name: "Destination".into(),
+                    identifier: "DST".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .id;
+            crate::db::queries::members::upsert_member(&conn, target, maintainer.id, Role::Viewer)
+                .unwrap();
+            target
+        };
+        let app = app_as_user(db.clone(), &maintainer);
+        let (id, _) = seed_issue_with_seq(&app, source, "Gated").await;
+        let uri = format!("/api/issues/{id}/move");
+
+        let resp = json_post(&app, &uri, serde_json::json!({"project_id": target})).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let still = body_of(json_get(&app, &format!("/api/issues/{id}")).await).await;
+        assert_eq!(still["identifier"], "MEM-1");
+
+        {
+            let conn = db.write().unwrap();
+            crate::db::queries::members::upsert_member(
+                &conn,
+                target,
+                maintainer.id,
+                Role::Maintainer,
+            )
+            .unwrap();
+        }
+        let resp = json_post(&app, &uri, serde_json::json!({"project_id": target})).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_of(resp).await["issue"]["identifier"], "DST-1");
     }
 
     async fn next_event(
@@ -729,6 +1072,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_orders_by_target_date_with_undated_last() {
+        let app = test_app();
+        let (project_id, _) = seed_project(&app).await;
+        for (title, target_date) in [
+            ("Undated", None),
+            ("Later", Some("2026-09-01")),
+            ("Sooner", Some("2026-03-01")),
+        ] {
+            json_post(
+                &app,
+                "/api/issues",
+                serde_json::json!({"project_id": project_id, "title": title, "target_date": target_date}),
+            )
+            .await;
+        }
+
+        for (order, expected) in [
+            ("asc", ["Sooner", "Later", "Undated"]),
+            ("desc", ["Later", "Sooner", "Undated"]),
+        ] {
+            let list: Vec<serde_json::Value> = serde_json::from_value(
+                body_of(
+                    json_get(
+                        &app,
+                        &format!(
+                            "/api/issues?project_id={project_id}&order_by=target_date&order={order}"
+                        ),
+                    )
+                    .await,
+                )
+                .await,
+            )
+            .unwrap();
+            let titles: Vec<&str> = list
+                .iter()
+                .map(|issue| issue["title"].as_str().unwrap())
+                .collect();
+            assert_eq!(titles, expected, "{order}");
+        }
     }
 
     #[tokio::test]
@@ -1193,6 +1578,7 @@ mod tests {
                     super::list_issues(
                         State(db.clone()),
                         Extension(identity.clone()),
+                        axum::http::HeaderMap::new(),
                         Query(crate::db::models::ListIssuesQuery {
                             project_id,
                             ..Default::default()
@@ -1283,3 +1669,7 @@ mod tests {
 #[cfg(test)]
 #[path = "issue_assignees_tests.rs"]
 mod assignee_tests;
+
+#[cfg(test)]
+#[path = "issue_claims_tests.rs"]
+mod claim_tests;

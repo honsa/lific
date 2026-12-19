@@ -4,8 +4,16 @@
   import StatusIcon, { statusCssColor } from "../lib/StatusIcon.svelte";
   import { AlertTriangle, Eye, EyeOff, Check, Lock } from "lucide-svelte";
   import { onMount } from "svelte";
+  import { authRouteFor } from "../lib/loginRedirect";
 
-  let { navigate }: { navigate: (path: string) => void } = $props();
+  let {
+    navigate,
+    next = "/",
+  }: {
+    navigate: (path: string) => void;
+    /** Where to continue once the account exists (the page that sent us here). */
+    next?: string;
+  } = $props();
 
   let username = $state("");
   let email = $state("");
@@ -130,10 +138,10 @@
     const result = await signup(username, email, password);
 
     if (result.ok) {
-      saveSession(result.data.token);
+      saveSession();
       // Tick the first step done (the app's status-change), then enter.
       accountDone = true;
-      setTimeout(() => navigate("/"), 750);
+      setTimeout(() => navigate(next), 750);
     } else {
       error = result.error;
       loading = false;
@@ -144,14 +152,15 @@
 <AuthShell
   mode="signup"
   {navigate}
+  {next}
   {host}
   {instanceName}
   {loginMessage}
   {title}
   {subtitle}
   mascotSrc="/LizzyWriting.png"
-  mascotW={567}
-  mascotH={562}
+  mascotW={603}
+  mascotH={597}
 >
   {#if closed}
     <!-- Closed-signup state: no form. New accounts come from whoever runs the
@@ -166,7 +175,7 @@
       </div>
       <button
         type="button"
-        onclick={() => navigate("/login")}
+        onclick={() => navigate(authRouteFor("login", next))}
         class="rounded-lg bg-[var(--btn-success)] text-[var(--btn-success-text)]
                text-body-lg font-medium py-2.5 px-5 transition-all duration-200
                hover:bg-[var(--btn-success-hover)] motion-safe:active:scale-[0.98]

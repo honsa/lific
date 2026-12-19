@@ -21,7 +21,7 @@ import { shortcutHelpState } from "./shortcutHelpState.svelte";
 import { contextMenuState } from "./contextMenuState.svelte"; // LIF-248
 import { mobileNavState } from "./mobileNavState.svelte";
 
-export type ShortcutScope = "global" | "list" | "board" | "peek" | "palette" | "editor";
+export type ShortcutScope = "global" | "list" | "board" | "pages" | "inbox" | "detail" | "peek" | "palette" | "editor";
 
 export interface ShortcutEntry {
   /** Display form. Space-separated tokens render as separate <kbd> chips,
@@ -31,12 +31,15 @@ export interface ShortcutEntry {
   scope: ShortcutScope;
 }
 
-export const SCOPE_ORDER: ShortcutScope[] = ["global", "list", "board", "peek", "palette", "editor"];
+export const SCOPE_ORDER: ShortcutScope[] = ["global", "list", "board", "pages", "inbox", "detail", "peek", "palette", "editor"];
 
 export const SCOPE_LABEL: Record<ShortcutScope, string> = {
   global: "Global",
   list: "Issue list",
   board: "Board",
+  pages: "Pages",
+  inbox: "Inbox",
+  detail: "Issue and page view",
   peek: "Peek panel",
   palette: "Command palette",
   editor: "Markdown editor",
@@ -66,6 +69,9 @@ export const SHORTCUTS: ShortcutEntry[] = [
   { keys: "⇧ P", label: "Cycle priority", scope: "list" },
   { keys: "M", label: "Open the module picker", scope: "list" },
   { keys: "C", label: "New issue", scope: "list" },
+  { keys: "Enter", label: "In the composer: create and start the next one", scope: "list" },
+  { keys: "⌘ Enter", label: "In the composer: create and open it", scope: "list" },
+  { keys: "F", label: "Open filters", scope: "list" },
   { keys: "/", label: "Focus search", scope: "list" },
   { keys: "Esc", label: "Clear focus / selection / close a popover", scope: "list" },
 
@@ -74,7 +80,32 @@ export const SHORTCUTS: ShortcutEntry[] = [
   { keys: "⌘/Ctrl Click", label: "Peek card", scope: "board" },
   { keys: "Drag", label: "Move between columns and lanes", scope: "board" },
   { keys: "C", label: "New issue", scope: "board" },
+  { keys: "F", label: "Open filters", scope: "board" },
   { keys: "/", label: "Focus search", scope: "board" },
+
+  // ── Pages (PageList.svelte onKeydown) ────────────────────
+  { keys: "J ↓", label: "Next page", scope: "pages" },
+  { keys: "K ↑", label: "Previous page", scope: "pages" },
+  { keys: "Enter", label: "Open the focused page", scope: "pages" },
+  { keys: "Space", label: "Peek the focused page (without the reading pane)", scope: "pages" },
+  { keys: "P", label: "Pin or unpin", scope: "pages" },
+  { keys: "X", label: "Select or deselect", scope: "pages" },
+  { keys: "Ctrl/⌘ A", label: "Select every page shown", scope: "pages" },
+  { keys: "C", label: "New page", scope: "pages" },
+  { keys: "F", label: "Open filters", scope: "pages" },
+  { keys: "/", label: "Focus search", scope: "pages" },
+  { keys: "Right-click", label: "Page actions (press and hold on touch)", scope: "pages" },
+  { keys: "Esc", label: "Close a popover, clear the selection or the preview", scope: "pages" },
+
+  // ── Issue and page view (DocumentDetail.svelte, IssueDetail.svelte) ──
+  { keys: "E", label: "Edit the description", scope: "detail" },
+  { keys: "C", label: "Write a comment", scope: "detail" },
+  { keys: "S", label: "Change status (issues)", scope: "detail" },
+  { keys: "P", label: "Change priority (issues)", scope: "detail" },
+  { keys: "M", label: "Change module (issues)", scope: "detail" },
+  { keys: "L", label: "Edit labels (issues)", scope: "detail" },
+  { keys: "D", label: "Set the due date (issues)", scope: "detail" },
+  { keys: "Esc", label: "Back to the list", scope: "detail" },
 
   // ── Peek panel (PeekPanel.svelte) ─────────────────────────
   { keys: "Esc", label: "Close preview", scope: "peek" },
@@ -86,11 +117,28 @@ export const SHORTCUTS: ShortcutEntry[] = [
   { keys: "⌫", label: "Step back out of a submenu", scope: "palette" },
   { keys: "Esc", label: "Close", scope: "palette" },
 
-  // ── Markdown editor (EditableMarkdown.svelte, edit mode) ──
+  // ── Markdown editor (editor/cm/index.ts) ──
   { keys: "⌘ B", label: "Bold", scope: "editor" },
   { keys: "⌘ I", label: "Italic", scope: "editor" },
+  { keys: "⌘ E", label: "Inline code", scope: "editor" },
+  { keys: "⌘ ⇧ X", label: "Strikethrough", scope: "editor" },
   { keys: "⌘ ⇧ K", label: "Insert link", scope: "editor" },
-  { keys: "⌘ S", label: "Save", scope: "editor" },
+  { keys: "⌘ Enter", label: "Tick or untick the task on this line", scope: "editor" },
+  // ── Inbox (Inbox.svelte onKeydown) ──────────────────────
+  { keys: "J ↓", label: "Next issue", scope: "inbox" },
+  { keys: "K ↑", label: "Previous issue", scope: "inbox" },
+  { keys: "Enter O", label: "Open the issue", scope: "inbox" },
+  { keys: "U", label: "Mark read or unread", scope: "inbox" },
+  { keys: "E", label: "Mark done", scope: "inbox" },
+  { keys: "L", label: "Put off until tomorrow", scope: "inbox" },
+  { keys: "X", label: "Select or deselect", scope: "inbox" },
+  { keys: "⇧ A", label: "Mark everything shown as read", scope: "inbox" },
+  { keys: "1 … 6", label: "Switch tab", scope: "inbox" },
+  { keys: "/", label: "Search the inbox", scope: "inbox" },
+  { keys: "/", label: "Insert a block (heading, list, table…)", scope: "editor" },
+  { keys: "Tab ⇧ Tab", label: "Indent or outdent a list item", scope: "editor" },
+  { keys: "⌘ S", label: "Save now (saves on its own too)", scope: "editor" },
+  { keys: "Esc", label: "Leave the text", scope: "editor" },
 ];
 
 /** True when focus is in something that owns its own text input — a

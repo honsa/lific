@@ -12,8 +12,7 @@
 //!   enabled via `systemctl --user enable --now`. `loginctl enable-linger` is
 //!   attempted (best-effort) so the unit keeps running after logout.
 //! - **launchd (LaunchAgent)** on macOS: `~/Library/LaunchAgents/dev.lific.plist`,
-//!   loaded via `launchctl bootstrap gui/<uid>` (falling back to the legacy
-//!   `launchctl load -w` on older systems).
+//!   loaded via `launchctl bootstrap gui/<uid>`.
 //! - **Windows (per-user startup)**: a `Lific` value under the user's `Run`
 //!   registry key starts a small supervisor that Lific runs itself. See
 //!   [`windows`] for why this is not Task Scheduler.
@@ -23,7 +22,8 @@
 //! Process-spawning lives in thin wrappers that the commands share.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 pub mod windows;
 
@@ -728,23 +728,46 @@ fn launchd_domain() -> Result<String, String> {
 }
 
 /// Load (or reload) the LaunchAgent at `path` into the user's GUI domain.
-///
-/// Shared by [`install`] and [`restart`], which perform an identical dance:
-/// boot out any already-loaded copy, bootstrap the new one, and fall back to
-/// the legacy `launchctl load -w` on macOS versions without `bootstrap`.
 fn launchd_bootstrap(path: &Path) -> Result<(), String> {
-    let domain = launchd_domain()?;
-    let _ = Command::new("launchctl")
-        .args(["bootout", &format!("{domain}/{LAUNCHD_LABEL}")])
-        .output();
-    let boot = Command::new("launchctl")
-        .args(["bootstrap", &domain, &path.display().to_string()])
-        .output()
-        .map_err(|e| format!("launchctl failed to run: {e}"))?;
-    if !boot.status.success() {
-        run_ok("launchctl", &["load", "-w", &path.display().to_string()])?;
+    launchd_reload(&launchd_domain()?, path, Duration::from_secs(15), |args| {
+        run_command("launchctl", args)
+    })
+}
+
+fn launchd_reload(
+    domain: &str,
+    path: &Path,
+    timeout: Duration,
+    mut launchctl: impl FnMut(&[&str]) -> Result<Output, String>,
+) -> Result<(), String> {
+    let target = format!("{domain}/{LAUNCHD_LABEL}");
+    let bootout = ["bootout", &target];
+    let print = ["print", &target];
+    let stop = launchctl(&bootout)?;
+    // bootout returns before the old server stops answering health probes.
+    // Only "service not found" (113) proves the label is free, including
+    // on first install or after `service stop`, when bootout itself can fail.
+    let deadline = Instant::now() + timeout;
+    loop {
+        let job = launchctl(&print)?;
+        if job.status.code() == Some(113) {
+            break;
+        }
+        check_output("launchctl", &print, &job)?;
+        // A previous bootout may already be in progress (EINPROGRESS/EALREADY).
+        if !matches!(stop.status.code(), Some(36 | 37)) {
+            check_output("launchctl", &bootout, &stop)?;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for launchd to remove {target}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    Ok(())
+
+    // Legacy `load -w` exits zero even when it fails. Preserve bootstrap's error.
+    let plist = path.to_string_lossy();
+    let bootstrap = ["bootstrap", domain, &plist];
+    check_output("launchctl", &bootstrap, &launchctl(&bootstrap)?)
 }
 
 /// Outcome of an install, for both human and JSON output.
@@ -908,6 +931,62 @@ pub fn restart(manager: Manager) -> Result<(), String> {
     }
 }
 
+/// Whether the manager already knows the server died after a start, so a
+/// caller waiting for it to answer can stop early. Only systemd reports this
+/// cheaply: a unit that exited is `failed`, or waiting in `auto-restart` under
+/// `Restart=on-failure`. Elsewhere this is always false and the caller waits.
+pub fn has_crashed(manager: Manager) -> bool {
+    match manager {
+        Manager::SystemdUser => Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                SYSTEMD_UNIT_NAME,
+                "--property=ActiveState,SubState",
+            ])
+            .output()
+            .is_ok_and(|o| unit_state_is_crashed(&String::from_utf8_lossy(&o.stdout))),
+        Manager::Launchd | Manager::WindowsUser => false,
+    }
+}
+
+fn unit_state_is_crashed(show: &str) -> bool {
+    show.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "ActiveState=failed" | "SubState=auto-restart" | "SubState=failed"
+        )
+    })
+}
+
+/// The service's last few log lines, when the platform can read them without
+/// knowing the instance directory. On systemd that is the journal, which holds
+/// the reason a server refused to start.
+pub fn recent_log(manager: Manager) -> Option<String> {
+    match manager {
+        Manager::SystemdUser => {
+            let out = Command::new("journalctl")
+                .args([
+                    "--user",
+                    "-u",
+                    SYSTEMD_UNIT_NAME,
+                    "-n",
+                    "5",
+                    "--since",
+                    "-2min",
+                    "--no-pager",
+                    "-o",
+                    "cat",
+                ])
+                .output()
+                .ok()?;
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (out.status.success() && !text.is_empty()).then_some(text)
+        }
+        Manager::Launchd | Manager::WindowsUser => None,
+    }
+}
+
 /// The hint we print for reading service logs on this platform.
 pub fn logs_hint(manager: Manager) -> String {
     match manager {
@@ -917,11 +996,18 @@ pub fn logs_hint(manager: Manager) -> String {
     }
 }
 
-fn run_ok(cmd: &str, args: &[&str]) -> Result<(), String> {
-    let out = Command::new(cmd)
+fn run_command(cmd: &str, args: &[&str]) -> Result<Output, String> {
+    Command::new(cmd)
         .args(args)
         .output()
-        .map_err(|e| format!("{cmd} failed to run: {e}"))?;
+        .map_err(|e| format!("{cmd} failed to run: {e}"))
+}
+
+fn run_ok(cmd: &str, args: &[&str]) -> Result<(), String> {
+    check_output(cmd, args, &run_command(cmd, args)?)
+}
+
+fn check_output(cmd: &str, args: &[&str], out: &Output) -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
@@ -943,6 +1029,23 @@ mod tests {
             config: PathBuf::from("/home/u/tracker/lific.toml"),
             workdir: PathBuf::from("/home/u/tracker"),
         }
+    }
+
+    #[test]
+    fn a_failed_or_restarting_unit_counts_as_crashed() {
+        assert!(unit_state_is_crashed(
+            "ActiveState=activating\nSubState=auto-restart\n"
+        ));
+        assert!(unit_state_is_crashed(
+            "ActiveState=failed\nSubState=failed\n"
+        ));
+        assert!(!unit_state_is_crashed(
+            "ActiveState=active\nSubState=running\n"
+        ));
+        assert!(!unit_state_is_crashed(
+            "ActiveState=activating\nSubState=start\n"
+        ));
+        assert!(!unit_state_is_crashed(""));
     }
 
     #[test]
@@ -1270,6 +1373,86 @@ mod tests {
             !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()),
             "expected gui/<uid>, got: {domain}"
         );
+    }
+
+    #[cfg(unix)]
+    mod launchd {
+        use super::*;
+        use std::os::unix::process::ExitStatusExt;
+
+        fn output(code: i32, stderr: &str) -> Output {
+            Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            }
+        }
+
+        #[test]
+        fn restart_waits_for_the_old_job_to_disappear_before_loading_the_plist() {
+            let mut polls_after_bootout = None;
+            let mut started = false;
+            launchd_reload(
+                "gui/501",
+                Path::new("a b.plist"),
+                Duration::from_secs(5),
+                |args| {
+                    Ok(match args {
+                        ["bootout", "gui/501/dev.lific"] => {
+                            polls_after_bootout = Some(0);
+                            output(0, "")
+                        }
+                        ["print", "gui/501/dev.lific"] => {
+                            let polls = polls_after_bootout.as_mut().unwrap();
+                            *polls += 1;
+                            if *polls == 1 {
+                                output(0, "")
+                            } else {
+                                output(113, "Could not find service")
+                            }
+                        }
+                        ["bootstrap", "gui/501", "a b.plist"] => {
+                            assert_eq!(polls_after_bootout, Some(2));
+                            started = true;
+                            output(0, "")
+                        }
+                        _ => panic!("unexpected launchctl {args:?}"),
+                    })
+                },
+            )
+            .unwrap();
+            assert!(started);
+        }
+
+        #[test]
+        fn starting_a_stopped_job_surfaces_bootstrap_failure_without_legacy_load() {
+            let err = launchd_reload("gui/501", Path::new("job.plist"), Duration::ZERO, |args| {
+                Ok(match args[0] {
+                    "bootout" => output(3, "No such process"),
+                    "print" => output(113, "Could not find service"),
+                    "bootstrap" => output(5, "Bootstrap failed: 5: Input/output error"),
+                    _ => panic!("unexpected launchctl {args:?}"),
+                })
+            })
+            .unwrap_err();
+            assert!(err.contains("Bootstrap failed: 5"), "{err}");
+        }
+
+        #[test]
+        fn a_stuck_job_or_failed_lookup_never_starts_a_replacement() {
+            for (code, expected) in [(0, "timed out"), (1, "Operation not permitted")] {
+                let err =
+                    launchd_reload("gui/501", Path::new("job.plist"), Duration::ZERO, |args| {
+                        Ok(match args[0] {
+                            "bootout" => output(0, ""),
+                            "print" => output(code, "Operation not permitted"),
+                            _ => panic!("unexpected launchctl {args:?}"),
+                        })
+                    })
+                    .unwrap_err();
+                assert!(err.contains(expected), "{err}");
+            }
+        }
     }
 
     #[test]
