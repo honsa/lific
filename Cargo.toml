@@ -73,7 +73,6 @@ serde_yaml = "0.9"
 # resolution. rmcp-macros is listed only to hold it to the same minor as rmcp.
 rmcp = { version = "~3.9", features = ["server", "transport-io", "transport-streamable-http-server", "macros"] }
 rmcp-macros = "~3.9"
-schemars = "0.8"
 anyhow = "1"
 
 # CLI
